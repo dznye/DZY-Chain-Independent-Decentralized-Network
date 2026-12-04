@@ -32,8 +32,8 @@ test('n members: the first n ranks are all of them, each once; then the order st
 	}
 });
 
-test('only from its block: mainnet from 29,300; other chains never unless a test says so', () => {
-	assert.equal(turnsWithout('dznye-mainnet', 29_299), false); assert.equal(turnsWithout('dznye-mainnet', 29_300), true);
+test('only from its block: off on mainnet for now; other chains never unless a test says so', () => {
+	assert.equal(turnsWithout('dznye-mainnet', 1e9), false);
 	assert.equal(turnsWithout('some-chain', 1e9), false);
 	testTurnsFrom('some-chain', 5); assert.equal(turnsWithout('some-chain', 5), true); testTurnsFrom('some-chain', null);
 });

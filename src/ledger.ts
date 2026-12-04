@@ -4006,7 +4006,7 @@ export const raffleFrom = (chain: string) => TEST_RAFFLE.get(chain) ?? (Object.h
 /* Backups without repeats (4 Dec 2026): from this block a backup maker's rank is drawn from the members not drawn yet
    (heart.ts turnWithout), so every licensed node has a turn within the first n ranks and a small one can carry on when a
    large one stops. Rank 0 is unchanged. Live height 29,123 when set. */
-const TURNS_FROM: Record<string, number> = { 'dznye-mainnet': 29_300 };
+const TURNS_FROM: Record<string, number> = {}; // mainnet: off until rehearsed clean (a rehearsal with it on did not settle a payment)
 const TEST_TURNS = new Map<string, number>();
 /** TEST ONLY: the block a test chain draws backups without repeats from (null: back to the rule) */
 export function testTurnsFrom(chain: string, height: number | null) { if (height === null) TEST_TURNS.delete(chain); else TEST_TURNS.set(chain, height); }
