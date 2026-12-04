@@ -17,6 +17,11 @@
 //          GENESIS (a genesis file from `cli.mjs genesis new`: sets CHAIN, AUTHORITY_ADDRESS, VALIDATORS and FEE, and
 //          checks its hash), HALT_HEIGHT (stop at that block for a planned upgrade),
 //          PUBLIC_URL (this node's public address: other nodes learn of it and can copy the chain from it),
+//          MAKER_ADDRESS, NODE_SECRET, HAND_ADDRESS, HAND_SECRET (the raffle chain: a node started by contract, holding no
+//          account key: its ticket book's secret and its hand key; see `cli.mjs node keys`),
+//          SWARM=1 (run in the swarm: nodes run the chain together, nobody in charge; PEERS are the first nodes to talk to,
+//          and every licensed node's address on the chain is found by itself),
+//          VAULT_KEY (a validator only: its own key for signing vault payouts, apart from VALIDATOR_SECRET),
 //          CHECKER_ADDRESS, CHECKER_SECRET (a follower only: a key with 1 DZY or more staked; the node checks in with it
 //          a few times an hour and earns a checker's share of the validators' wage on days it stayed active),
 //          OPERATOR + OPERATOR_SIG (a volunteer node: the staked account vouching for it, and its signature of the
@@ -108,7 +113,7 @@ function sourceOf(where) {
 const SEAL = { seal: fingerprint().seal, sealed: sealed()?.seal ?? null };
 const pool = decoderPool(); lendDecoder((raws, chainId) => pool.decode(raws, chainId));
 await lendSha256((s) => createHash('sha256').update(s, 'utf8').digest('hex'));
-export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1', sun, chain, authority, blockMs, blockBytes = 8_000_000, blobMb = 0, blobRefuse = null, follow, followMs = 2000, validators, validator, checker, peers = [], timeouts, fee, snapshotEvery, snapshotFrom, trust, genesisFile, haltHeight, publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth, watchMs = 5000, mediaFrom = 'https://wallet.dznye.com', mediaMs = 10 * 60_000 } = {}) {
+export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1', sun, chain, authority, blockMs, blockBytes = 8_000_000, blobMb = 0, blobRefuse = null, follow, followMs = 2000, validators, validator, maker, swarmMode = false, vaultKey, checker, peers = [], timeouts, fee, snapshotEvery, snapshotFrom, trust, genesisFile, haltHeight, publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth, watchMs = 5000, mediaFrom = 'https://wallet.dznye.com', mediaMs = 10 * 60_000 } = {}) {
 	const sources = String(follow ?? '').split(',').map((s) => s.trim()).filter(Boolean).map(sourceOf);
 	const firstNode = sources.find((s) => !s.archive)?.where;
 	if (genesisFile) { // one file every operator of a chain shares: the chain is exactly this, or the node does not start
@@ -171,7 +176,7 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 		if (!trust) { db.close(); throw new Error('Starting from a snapshot needs the hash of its block to trust (TRUST_HASH)'); }
 		try { snapshot = { ...(await getJson(snapshotFrom)('/snapshot')), trust }; } catch (e) { db.close(); throw new Error('Could not fetch the snapshot: ' + e.message); }
 	}
-	const core = new NodeCore({ sun, chain, authority, blockMs, blockBytes, leader: firstNode, validators, validator, checker: follow ? checker : undefined, timeouts, fee, snapshotEvery, snapshot, haltHeight, selfUrl: publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth }, store, wake, net);
+	const core = new NodeCore({ sun, chain, authority, blockMs, blockBytes, leader: firstNode, validators, validator, ...(maker ? { maker } : {}), ...(swarmMode ? { swarm: true, swarmPeers: peers.map((p) => p.replace(/\/+$/, '')) } : {}), ...(vaultKey !== undefined && !follow ? { vaultKey } : {}), checker: follow ? checker : undefined, timeouts, fee, snapshotEvery, snapshot, haltHeight, selfUrl: publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth }, store, wake, net);
 	await core.start();
 	if (core.broken) { db.close(); throw new Error(core.broken); }
 
@@ -273,7 +278,7 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 		announced = true;
 		return added;
 	}
-	if (follow && followMs > 0) {
+	if (follow && followMs > 0 && !swarmMode) { // (a swarm node catches up from its peers by itself)
 		const again = async () => {
 			if (stopped) return;
 			try { await sync(); } catch { /* the leader is unreachable: keep what we have and try again */ }
@@ -293,7 +298,7 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 		again();
 	}
 	// a validator looks on Solana for payments of cross-chain offers every few seconds (when it has a Solana node to ask)
-	const watcher = validator ? setInterval(() => { core.watch().catch(() => {}); }, watchMs) : null;
+	const watcher = validator || maker ? setInterval(() => { core.watch().catch(() => {}); }, watchMs) : null;
 	// files: copy a piece too few keep, and show once a chain day the ones this validator keeps
 	const blobRound = async () => {
 		if (stopped || !blobMb) return;
@@ -335,8 +340,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 		// Several validators: VALIDATORS = every validator's address, PEERS = the other validators' URLs (comma-separated).
 		validators: env.VALIDATORS ? env.VALIDATORS.split(',').map((v) => v.trim()).filter(Boolean) : undefined,
 		validator: !follow && env.VALIDATOR_SECRET ? { address: env.VALIDATOR_ADDRESS, secret: env.VALIDATOR_SECRET } : undefined,
+		// the raffle chain: a node started by contract, with NO account key. MAKER_ADDRESS = the account whose stake it runs,
+		// NODE_SECRET = the node's own secret (its ticket book), HAND_ADDRESS + HAND_SECRET = its hand key (check-ins and duties
+		// only). `node chain/cli.mjs node keys` makes them and prints what the owner's wallet signs (node.register)
+		...(env.MAKER_ADDRESS ? { maker: { address: env.MAKER_ADDRESS, node: env.NODE_SECRET ?? '', hand: { address: env.HAND_ADDRESS ?? '', secret: env.HAND_SECRET ?? '' } } } : {}),
+		// VAULT_KEY = the vault signer's own key (64 hex digits), apart from the validator's key (RAFFLE-CHAIN.md 4.8);
+		// unset: the key worked out from VALIDATOR_SECRET, which the first vaults list
+		...(!follow && env.VAULT_KEY ? { vaultKey: env.VAULT_KEY } : {}),
 		// CHECKER_ADDRESS / CHECKER_SECRET = a follower's checker key (1 DZY or more staked): it checks in and earns a checker's share
 		checker: follow && env.CHECKER_SECRET ? { address: env.CHECKER_ADDRESS, secret: env.CHECKER_SECRET } : undefined,
+		...(env.SWARM === '1' ? { swarmMode: true } : {}),
 		peers: env.PEERS ? env.PEERS.split(',').map((v) => v.trim()).filter(Boolean) : []
 	});
 	const s = node.core.state;

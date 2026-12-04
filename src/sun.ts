@@ -3,10 +3,11 @@ import { canon, isAddrHex, sha256 } from './crypto.ts';
 import { BP, DAY, DECIMALS, IDX, RULES as R, SUB, SUPPLY as SUPPLY_B, TICK, YEAR, bufferFor, feeNext, moneyGrowthBp, nextFloor, nextRate, policyTarget, seatWeight, ticketsFor, useGapBp, wageSub } from '../v2/rules.mjs';
 // @ts-ignore
 import { saleCost, salePrice, saleUnitsFor } from '../v2/sale.mjs';
-import { creditCoin, crewOn, exchangeOn, powers, RULES as LEDGER, weightOf, type State } from './ledger.ts';
+import { creditCoin, crewOn, shopOn, exchangeOn, powers, RULES as LEDGER, weightOf, type State } from './ledger.ts';
 import { dayOf, feeFloor, fullness, heartHeld, leastWorking, mayVouch, vouched, payMakers, priceMinute, share, sizeAfter, splitCarry, spotPrice, stakeTime } from './heart.ts';
 import { keysOf, peek } from './layer.ts';
 import { checkHeader } from './btc.ts';
+import { seedFor } from './tickets.ts';
 
 /* The Sun: the Dznye chain's own economy, on a chain whose genesis chose it (State.sun). Formula for formula it is the
    economy tested first in chain/v2/econ.mjs; chain/economy.test.mjs runs both side by side and requires every number
@@ -39,7 +40,7 @@ export interface Fed { floor: number; rate: number; M: number[]; tx: number; blo
 /** one account's starter credit: what it has used, repaid, when it took it and at what rate, when it is due */
 export interface Credit { used: number; paid: number; at: number; due: number; rate: number; name?: string; closed?: boolean }
 export interface CreditBook { budget: number; sub: string; day: number; today: number; out: Record<string, Credit>; bad: Record<string, number> }
-export interface Round { prize: number; k: number; W: number; at?: number; winners?: (string | null)[]; bh?: number; src?: string } // bh: the Bitcoin tip when the round was made; src: what it was drawn from (btc:<height> or own)
+export interface Round { prize: number; k: number; W: number; at?: number; winners?: (string | null)[]; bh?: number; src?: string; /** the raffle chain: the crew period it was made in (drawn from the chain's own random value two periods on) */ e?: number } // bh: the Bitcoin tip when the round was made; src: what it was drawn from (btc:<height> or own)
 /** the newest Bitcoin headers the chain holds: the tip, and the last BTC_RECENT heights and hashes (for draws and re-orgs) */
 export interface BtcTip { height: number; hash: string; time: number; recent: [number, string][] }
 const BTC_MAX = 10, BTC_RECENT = 288, BTC_PAST = 3 * 3_600_000, BTC_FUTURE = 2 * 3_600_000;
@@ -435,6 +436,7 @@ export const SUN_HANDLERS: Record<string, Handler> = {
 	/** lock DZY for 1 to 100 whole years: weight = DZY x years, in the raffle from this minute until the lock ends. Nothing unlocks early. */
 	lock(s, from, d, id) {
 		needSun(s); only(d, 'amount', 'years');
+		if (shopOn(s)) fail('the chain makes no new locks: no personal contracts any more (locks made before run as promised)');
 		const amt = d.amount, years = d.years;
 		if (typeof years !== 'number' || !Number.isSafeInteger(years) || years < N(R.minYears) || years > N(R.maxYears)) fail(`lock for 1 to ${R.maxYears} whole years`);
 		if (typeof amt !== 'number' || !Number.isSafeInteger(amt) || amt <= 0) fail('the amount must be a whole number above zero');
@@ -533,7 +535,7 @@ export async function bonusWinner(s: State, w: string[], last: string, day: numb
 	let c = 0n;
 	for (const v of w) { const x = s.heart ? stakeTime(s, v) : B(weightOf(s, v)); if (x > 0n) { c += x; list.push([c, v]); } }
 	if (!c) return w.find((v) => v > last) ?? w[0];
-	const u = sunOf(s), x = B('0x' + (await sha256(`dznye-bonus:${u.btc ? u.btc.hash : s.last}:${day}`))) % c;
+	const u = sunOf(s), x = B('0x' + (await sha256(`dznye-bonus:${s.rnd ? seedFor(s.rnd, periodNow(s)) : u.btc ? u.btc.hash : s.last}:${day}`))) % c; // the raffle chain: its own random value
 	return list.find(([top]) => top > x)![1];
 }
 /** The crew upgrade, once a chain day: the day's wage split by blocks each validator made (its work), the bonus to one
@@ -628,7 +630,9 @@ function heartMinute(s: State, release: number): number {
 }
 /** the yearly base rate of every loan, in basis points (the policy rate) */
 export const policyRate = (s: State) => sunOf(s).fed.rate;
-async function tick(s: State) {
+/** the crew period the chain clock is in (the raffle chain's random value moves on by these) */
+const periodNow = (s: State) => Math.floor((sunOf(s).stamp * 60_000) / LEDGER.crewEveryMs);
+async function tick(s: State, asleep = false) { // asleep: a minute run later, by sunCatchUp: no winners are drawn in it
 	const u = sunOf(s);
 	// rounds past their answer time: what nobody collected goes to the Sun, and those winners sit out
 	for (const m of roundsInOrder(s)) {
@@ -638,13 +642,20 @@ async function tick(s: State) {
 		delete u.rounds[m];
 	}
 	// rounds whose next Bitcoin block has arrived are drawn from its hash; a round with none for seedWait minutes, from the chain's own block
-	for (const m of roundsInOrder(s)) {
+	for (const m of asleep ? [] : roundsInOrder(s)) {
 		const r = u.rounds[m];
 		if (r.winners || r.bh === undefined || !u.btc || u.btc.height <= r.bh) continue;
 		const next = u.btc.recent.find(([h]) => h === r.bh! + 1);
 		if (next) await resolve(s, m, { seed: 'dznye-btc:' + next[1], src: 'btc:' + next[0] });
 	}
-	for (const m of roundsInOrder(s)) if (!u.rounds[m].winners && u.minute - N(m) >= u.seedWait) await resolve(s, m);
+	// the raffle chain: rounds made in period e are drawn from the chain's own random value as it stood at the end of period e,
+	// once period e+2 has begun (nothing from Bitcoin; nobody can know it when the round is made)
+	for (const m of asleep || !s.rnd ? [] : roundsInOrder(s)) {
+		const r = u.rounds[m];
+		if (r.winners || r.e === undefined || periodNow(s) < r.e + 2) continue;
+		await resolve(s, m, { seed: 'dznye-rnd:' + seedFor(s.rnd!, r.e + 2), src: 'rnd:' + r.e });
+	}
+	for (const m of asleep ? [] : roundsInOrder(s)) if (!u.rounds[m].winners && !(s.rnd && u.rounds[m].e !== undefined) && u.minute - N(m) >= u.seedWait) await resolve(s, m);
 	// 1. profit = fees (spread over about a day) + the Sun's drip, which grows with the share of DZY in people's hands
 	//    and is never more than the fees released this minute
 	//    councilBp of the fees released go to the council fund (the validators' wage); the rest is the profit
@@ -686,8 +697,8 @@ async function tick(s: State) {
 		const k = N(ticketsFor(R, B(u.N))), prize = Math.floor(u.valPool / k);
 		if (prize) {
 			u.valPool -= prize * k; u.roundPot += prize * k;
-			u.rounds[String(u.minute)] = { prize, k, W: u.W, ...(u.btc ? { bh: u.btc.height } : {}) };
-			if (u.seedWait === 0) await resolve(s, String(u.minute));
+			u.rounds[String(u.minute)] = { prize, k, W: u.W, ...(s.regs ? { e: periodNow(s) } : u.btc ? { bh: u.btc.height } : {}) }; // the raffle chain: by its own random value, not Bitcoin
+			if (u.seedWait === 0 && !asleep && !s.regs) await resolve(s, String(u.minute));
 		}
 	} else if (u.valPool) { setSun(s, sunBal(s) + u.valPool); u.valPool = 0; } // nobody is taking part
 	// 4. the validators' wage from the council fund, and the Sun's budgets
@@ -718,22 +729,66 @@ async function tick(s: State) {
 	}
 }
 
+/* ---------- sleeping when idle ---------- */
+/* From its block on, a quiet chain makes no empty block every minute: it makes one every idleMinutes, and the next block
+   (that one, or the one a transaction asks for) first runs the minutes slept through, so the Sun keeps the clock's time.
+   - They run BEFORE the block's transactions: nobody who acts now gets into a past minute's raffle.
+   - No winners are drawn in them. Their rounds are drawn by the block's own minute, after its transactions, exactly
+     when a round is drawn anyway; so no winner's time to answer starts in the past.
+   - At most maxCatchUp minutes pass with one block (idleMinutes is well inside it). A longer standstill loses the rest,
+     as every standstill did before.
+   The live chain sleeps from block 28,363 (set 3 Dec 2026, live height 28,353): every node runs this code before it. */
+export const SLEEP = { idleMinutes: 5, maxCatchUp: 15 } as const;
+const SLEEP_FROM: Record<string, number> = { 'dznye-mainnet': 28_363 };
+const TEST_SLEEP = new Map<string, number>();
+/** TEST ONLY: the block sleeping starts at on a test chain (null: back to the rule) */
+export function testSleepFrom(chain: string, from: number | null) { if (from === null) TEST_SLEEP.delete(chain); else TEST_SLEEP.set(chain, from); }
+export const sleepFrom = (chain: string) => TEST_SLEEP.get(chain) ?? (Object.hasOwn(SLEEP_FROM, chain) ? SLEEP_FROM[chain] : Infinity);
+export const sleepOn = (s: State, height: number = s.height + 1) => !!s.sun && height >= sleepFrom(s.chain);
+
+/** is a round waiting to be drawn from a Bitcoin block the chain already holds? A sleeping node then makes the next
+    minute's block without waiting, so winners hear as soon as they do today. (The node's choice, not a rule.) */
+export const drawDue = (s: State) => { const u = s.sun ? sunOf(s) : null; return !!u?.btc && Object.values(u.rounds).some((r) => !r.winners && r.bh !== undefined && u.btc!.height > r.bh); };
+
+/** Before a block's transactions: run the chain minutes slept through, all but the block's own (sunBlock runs that one).
+    Each is what an empty block made in it would have done to the Sun, except that no winners are drawn. */
+export async function sunCatchUp(s: State, time: number) {
+	if (!sleepOn(s)) return;
+	const u = sunOf(s), clock = Math.floor(time / 60_000), missed = Math.min(clock - u.stamp, SLEEP.maxCatchUp) - 1;
+	if (missed <= 0) return;
+	u.stamp = clock - 1 - missed;
+	for (let i = 0; i < missed; i++) {
+		feeAfter(s, 0, 0); u.fed.blocks += 1;
+		await passMinute(s, u.stamp + 1, time, true);
+	}
+}
+
+/** the fee follows how full the block was, never below the commission's floor
+    (the Heart upgrade: how full by weight, and the next block's limit follows) */
+function feeAfter(s: State, txCount: number, bytes: number) {
+	const u = sunOf(s);
+	if (s.heart) { const room = s.heart.size, full = fullness(s, bytes); s.fee = Math.max(N(feeNext(R, B(s.fee ?? 1), B(Math.min(full, room)), B(room) / 2n)), u.fed.floor, feeFloor(s)); sizeAfter(s, bytes); }
+	else s.fee = Math.max(N(feeNext(R, B(s.fee ?? 1), B(txCount), R.maxTxPerBlock / 2n)), u.fed.floor);
+}
+async function passMinute(s: State, stamp: number, time: number, asleep = false) {
+	const u = sunOf(s);
+	u.stamp = stamp; dropStale(s, time); await tick(s, asleep);
+	if ((s.fee ?? 0) < u.fed.floor) s.fee = u.fed.floor; if (s.heart) s.fee = Math.max(s.fee ?? 0, feeFloor(s)); // a new day may have raised the floor
+}
+
 /** After a block's transactions: the fee follows how full the block was, and if the clock has reached a new minute,
-    one chain minute passes (exactly one, however long the chain stood still). */
+    one chain minute passes (exactly one; minutes slept through have run before the transactions, sunCatchUp). */
 export async function sunBlock(s: State, time: number, txCount: number, proposer?: string, bytes = 0) {
 	if (!s.sun) return;
 	if (!Number.isSafeInteger(txCount) || txCount < 0) fail('bad transaction count');
 	const u = sunOf(s), clock = Math.floor(time / 60_000);
-	// the fee follows how full the block was, never below the commission's floor
-	// (the Heart upgrade: how full by weight, and the next block's limit follows)
-	if (s.heart) { const room = s.heart.size, full = fullness(s, bytes); s.fee = Math.max(N(feeNext(R, B(s.fee ?? 1), B(Math.min(full, room)), B(room) / 2n)), u.fed.floor, feeFloor(s)); sizeAfter(s, bytes); }
-	else s.fee = Math.max(N(feeNext(R, B(s.fee ?? 1), B(txCount), R.maxTxPerBlock / 2n)), u.fed.floor);
+	feeAfter(s, txCount, bytes);
 	u.fed.tx += txCount; u.fed.blocks += 1;
 	if (proposer !== undefined && s.validators.includes(proposer)) {
 		u.worked[proposer] = u.minute; // it did its turn
 		if (crewOn(s)) (u.work ??= {})[proposer] = (u.work[proposer] ?? 0) + 1; // the crew upgrade: blocks made today, for pay by work
 	}
-	if (clock > u.stamp) { u.stamp = clock; dropStale(s, time); await tick(s); if ((s.fee ?? 0) < u.fed.floor) s.fee = u.fed.floor; if (s.heart) s.fee = Math.max(s.fee ?? 0, feeFloor(s)); } // a new day may have raised the floor
+	if (clock > u.stamp) await passMinute(s, clock, time);
 }
 
 /* ---------- views ---------- */

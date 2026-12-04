@@ -1,22 +1,25 @@
 import { feeFloor, heartView, maxTx, vouchers } from './heart.ts';
 import { explain } from './plain.ts';
 import { evmAnswer, receiptsOf, keepReceipts, type Receipt } from './evmledger.ts';
-import { isAwake, metadata, usdFor, BLOB } from './blobs.ts';
+import { isAwake, metadata, usdFor, usdForMonths, blocksOf, nftUpOn, BLOB, NFT_UP } from './blobs.ts';
 import { bare } from './block.ts';
 import { layerRoot } from './zones.ts';
-import { blockHash, checkBlock, fewestSigners, roundOf, signVote, turns, weights, verifyBlock, voteMessage, type Block, type Proposed, type Signer, type VoteType } from './block.ts';
+import { txsMatch, blockHash, checkBlock, fewestSigners, roundOf, signVote, turns, weights, verifyBlock, voteMessage, type Block, type Proposed, type Signer, type VoteType } from './block.ts';
 import { Engine, type Memory, type Step } from './consensus.ts';
-import { canon, sign, solanaAddress, verify } from './crypto.ts';
-import { namesV2On, premiumNameUsd, indexView } from './ledger.ts';
+import { canon, newKey, sign, solanaAddress, verify } from './crypto.ts';
+import { namesV2On, premiumNameUsd, indexView, NODE_DUTIES, raffleOn, regLive, regOf, txId, vaultSigners } from './ledger.ts';
+import { TicketBook } from './tickets.ts';
+import { Swarm, type SwarmIO, type SwarmMsg } from './swarm.ts';
 import { spotPrice } from './heart.ts';
 import { creditView, economyView, MIN_BUY, openTickets, SUN_BURN, SUN_DOLLARS, sunBuyProblem, sunGenesis, sunMemo, sunPayment, sunSupply, sunView } from './ledger.ts';
 import { depositEvm, depositSol, evmDepositsIn, evmFinalized, evmPaidIn, solDepositSignatures, solPaidIn } from './deposit.ts';
 import type { SunGenesis } from './sun.ts';
 // @ts-ignore: plain JavaScript shared with the tested model
 import { rulesJson } from '../v2/rules.mjs';
-import { itemOf, usdCost, xLive, applyTx, nonceOf, loansOf, exchangeOn, exchangeVaults, exchangeVaultFrom, exchangeView, X_COINS, balanceOf, crewFrom, crewOn, genesis, isAddr, isCandidate, NATIVE, RULES, seatPrice, volunteerMessage, streamView, recordOf, recordsOf, spaceRecords, signTx, xMemo, stateRoot, viewContract, type TxReport, supplyOf, type Account, type SignedVote, type State, type Tx, poolQuote, swapPlan, poolAverage, positionHealth, totalVoteWeight, voteWeight, partnerFreeLeft } from './ledger.ts';
+import { itemOf, usdCost, xLive, applyTx, nonceOf, loansOf, exchangeOn, exchangeVaults, exchangeVaultFrom, exchangeView, X_COINS, balanceOf, crewFrom, crewOn, genesis, isAddr, isCandidate, NATIVE, RULES, seatPrice, drawDue, SLEEP, sleepOn, volunteerMessage, streamView, recordOf, recordsOf, spaceRecords, signTx, xMemo, stateRoot, viewContract, type TxReport, supplyOf, type Account, type SignedVote, type State, type Tx, poolQuote, swapPlan, poolAverage, positionHealth, totalVoteWeight, voteWeight, partnerFreeLeft } from './ledger.ts';
 import { Sequencer } from './sequencer.ts';
-import { evmSignerOf, payoutId32, releaseFor, signRelease, signSolRelease, solReleaseFor } from './xrelease.ts';
+import { decodeSigners, evmKeyOf, payoutId32, releaseCall, releaseFor, setSignersCall, signReleaseWith, signSignersWith, signSolRelease, solReleaseFor, sortSigs, SIGNERS_SELECTOR, vaultKeyOf } from './xrelease.ts';
+import { evmAddressOf } from './evmsign.ts';
 import { checkEvmVault, checkSolVault, depositsInTx, eachInTurn, paymentThere, finalBlock, pricesWorthPosting, readChainPrices, solPda, scanEvmVault, scanSolVault, type FoundDeposit } from './xwatch.ts';
 import { EVM } from './evm.ts';
 import { USDC_MINT } from './solana.ts';
@@ -61,6 +64,8 @@ export interface Store {
 	/** small named notes that must survive a restart (a validator's own votes) */
 	noteGet(key: string): string | null;
 	noteSet(key: string, value: string): void;
+	/** keep a block from before where this chain started here (node.ts backfill); optional */
+	fill?(block: Block): void;
 	/** write a kept block again without the files' bytes it no longer has to keep; optional */
 	rewrite?(block: Block): void;
 }
@@ -79,6 +84,22 @@ export interface NodeConfig {
 	validators?: string[]; // who agrees on blocks (default: the authority alone)
 	fee?: number; // DZY parts every transaction pays, fixed at genesis (default 0: no fee)
 	validator?: Signer; // this node's validator key, when it is a validator
+	/** The raffle chain: a node started by contract (node.register), holding NO account key. `address`: the account whose
+	    stake it runs (public); `node`: the node's own secret (64 hex digits) its ticket book and random chain are made from;
+	    `hand`: its hand key, which signs its check-ins and duties and nothing else. `bookSize`: tests only. */
+	maker?: { address: string; node: string; hand: Signer; bookSize?: number };
+	/** the swarm (swarm.ts): nodes run the chain together with nobody in charge. Every node keeps the branches it checked, stores
+	    only final blocks, and passes blocks and transactions on to its peers; a licensed maker makes blocks in its turn. Peers:
+	    `swarmPeers`, the host's network, and every licensed node's address on the chain itself (its check-in) */
+	swarm?: boolean;
+	swarmPeers?: string[];
+	/** tests: how often a maker with blocks waiting to be final makes another (default 2 s) */
+	swarmHeartbeatMs?: number;
+	/** how often a swarm node looks while there is work (payments waiting, blocks not yet final), and while there is none.
+	    A host that pays by the wake-up (Cloudflare) sets these higher. Defaults: 250 ms and 2 s */
+	swarmTickMs?: number; swarmIdleMs?: number;
+	/* (a maker given no `node` secret and no hand secret makes its own on first start and keeps them in its storage: nobody
+	   handles them. GET /license shows what its owner approves from the wallet: node.register) */
 	blockBytes?: number; // the biggest block this node takes and can store (the Heart upgrade: declared when it checks in)
 	blockMs?: number; // single validator: how long to gather transactions before a block
 	leader?: string; // on a follower: where to send people who want to submit
@@ -117,6 +138,10 @@ export interface NodeConfig {
 	selfUrl?: string;
 	/** checkers: on a follower, a staked key (1 DZY or more) it checks in with, so it earns a checker's share */
 	checker?: { address: string; secret: string };
+	/** the vault signer's own key (64 hex digits, secp256k1), for Ethereum-style vaults: kept apart from the validator's
+	    account key (RAFFLE-CHAIN.md 4.8). Unset: the key worked out from the validator's secret, which the first vaults
+	    list. A vault lists one or the other; the node signs with whichever is set. */
+	vaultKey?: string;
 	/** accept peers on private addresses (tests and private networks only) */
 	allowLocalPeers?: boolean;
 }
@@ -130,6 +155,7 @@ interface VoteMsg { kind: 'vote'; type: VoteType; height: number; round: number;
 type Msg = ProposalMsg | VoteMsg;
 const proposalMessage = (chain: string, height: number, round: number, validRound: number, id: string) => 'dzy-proposal:' + canon({ chain, height, round, validRound, block: id });
 
+const CLOCK_DOUBT = 10 * 60_000; // a follower: how far ahead of its clock a block may be dated and still be put down to that clock
 const MAX_PEERS = 200, PEER_PER_MINUTE = 10, VIEW_PER_MINUTE = 120, LINKS_FRESH_MS = 5 * 60_000, LINKS_PER_LOOK = 3, MAX_BODY = 20_000, MAX_PART_BODY = 135_000, MAX_EVM_BODY = 400_000, EVM_PER_MINUTE = 600, MAX_CONSENSUS_BODY = 10_500_000, TX_PER_MINUTE = 60, RELAY_PER_MINUTE = 600, CONSENSUS_PER_MINUTE = 6000, GET_PER_MINUTE = 1200, ROUNDS_AHEAD = 50;
 const HINT_PER_MINUTE = 10, MAX_HINTS = 1_000, HINT_LIFE = 24 * 3_600_000, SUN_LOOKS = 10; // purchases told to this node: per address a minute, kept at once, kept for, looked at per wake-up
 // personal deposit addresses (deposit.ts) this node watches: asks per address a minute, kept at once, kept for (from the
@@ -159,12 +185,20 @@ const FANOUT = 24; // how many nodes a message from someone else is passed on to
 export class NodeCore {
 	broken = ''; // why this node cannot run, if it cannot
 	alert = ''; // on a follower: proof-worthy trouble seen in the history it was shown
+	clock = ''; // on a follower: a block it will not take yet, being dated past this computer's clock; gone once it takes one
 	private cfg: NodeConfig;
 	private store: Store;
 	private wake: (ms: number) => void | Promise<void>;
 	private net: Net | null;
 	private seq: Sequencer | null = null;
 	private by: Signer | null = null;
+	private maker: { hand: Signer; book: TicketBook } | null = null;
+	/** the swarm, when this node runs in it */
+	private sw: Swarm | null = null;
+	private outbox: { peer: string; msg: SwarmMsg }[] = [];
+	private pullAt = 0;
+	/** the raffle chain's switch-over happened: this validator node's account runs a maker node now, which makes the blocks */
+	handedOver = false;
 	private followed!: State;
 	private first!: State;
 	private busy: Promise<unknown> = Promise.resolve();
@@ -237,7 +271,7 @@ export class NodeCore {
 		if (!chain || !isAddr(authority)) { this.broken = 'The node is not set up (chain name and authority address)'; return; }
 		try { this.first = sun ? await sunGenesis(sun) : await genesis(chain, authority, 0, this.cfg.validators?.length ? this.cfg.validators : [authority], this.cfg.fee ?? 0); } catch (e) { this.broken = (e as Error).message; return; }
 		// a validator's node vouches for itself with its own key, so volunteers list it too
-		if (!this.cfg.operator && this.cfg.validator && this.cfg.selfUrl) this.cfg.operator = { address: this.cfg.validator.address, sig: await sign(this.cfg.validator.secret, volunteerMessage(chain, this.cfg.selfUrl.replace(/\/+$/, ''))) };
+		if (!this.cfg.operator && this.cfg.validator && !this.cfg.maker && this.cfg.selfUrl) this.cfg.operator = { address: this.cfg.validator.address, sig: await sign(this.cfg.validator.secret, volunteerMessage(chain, this.cfg.selfUrl.replace(/\/+$/, ''))) };
 		if (!this.store.loadState() && this.cfg.snapshot) {
 			const why = await this.takeSnapshot(this.cfg.snapshot);
 			if (why) { this.broken = 'The snapshot was not used: ' + why; return; }
@@ -263,14 +297,59 @@ export class NodeCore {
 			: trusted ? !!from && (await blockHash(chain, from)) === trusted.hash
 			: this.store.block(1)?.prev === this.first.last;
 		if (state.chain !== chain || state.authority !== authority || !startsHere) { this.broken = 'The settings do not match the chain already stored here'; return; }
-		const by = this.cfg.validator ?? null;
+		const mk = this.cfg.maker;
+		if (mk) { // the raffle chain: a node started by contract holds no account key, only its book and its hand key
+			if (this.cfg.validator) { this.broken = 'A node is either a validator with its account key or a maker with none, not both'; return; }
+			if (this.cfg.vaultKey === undefined) { // its own vault signing key, made here once, kept in its storage
+				let k = this.store.noteGet('own-vault-key');
+				if (!k || vaultKeyOf(k) === null) { for (;;) { const b = new Uint8Array(32); crypto.getRandomValues(b); k = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''); if (vaultKeyOf(k) !== null) break; } this.store.noteSet('own-vault-key', k); }
+				this.cfg.vaultKey = k;
+			}
+			const selfKeyed = !mk.node && !mk.hand?.secret;
+			if (selfKeyed) { // a self-keying node: its own keys, made here once, kept in its own storage
+				let own: { node: string; hand: Signer } | null = null;
+				try { const k = JSON.parse(this.store.noteGet('own-keys') ?? 'null'); if (k && /^[0-9a-f]{64}$/.test(k.node) && isAddr(k.hand?.address) && typeof k.hand?.secret === 'string') own = k; } catch { /* none */ }
+				if (!own) {
+					const b = new Uint8Array(32); crypto.getRandomValues(b);
+					own = { node: Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''), hand: await newKey() };
+					this.store.noteSet('own-keys', JSON.stringify(own));
+				}
+				mk.node = own.node; mk.hand = own.hand;
+			}
+			try { if (!isAddr(mk.address) || !(await verify(mk.hand.address, 'dzy-key-check', await sign(mk.hand.secret, 'dzy-key-check')))) throw new Error(); } catch { this.broken = 'The hand key is not a key pair (address and secret)'; return; }
+			let book: TicketBook;
+			const r = regOf(state, mk.address);
+			try {
+				let saved: string[] | undefined; try { const k = JSON.parse(this.store.noteGet('ticket-book') ?? 'null'); if (Array.isArray(k)) saved = k; } catch { /* none */ }
+				book = new TicketBook(mk.node, mk.bookSize, saved);
+				// the saved checkpoints must lead to the link the chain holds for this node now; else make the book again
+				if (saved && r && r.seed !== book.link(r.n)) book = new TicketBook(mk.node, mk.bookSize);
+				if (r && (r.seed !== book.link(r.n) || r.root !== book.root(r.n)) && !selfKeyed) { this.broken = 'This node secret is not the one the chain holds for that node (moved, or another secret)'; return; }
+				this.store.noteSet('ticket-book', JSON.stringify(book.saved()));
+			} catch (e) { this.broken = 'The node secret: ' + (e as Error).message; return; }
+			if (r && r.hand !== mk.hand.address && !selfKeyed) { this.broken = 'This hand key is not the one the chain holds for that node (moved?)'; return; }
+			// a self-keying node not (or not yet) licensed with its own keys: it follows and checks the chain like any copy, and
+			// shows its license request (GET /license) until its owner approves it from the wallet
+			if (selfKeyed && !(r && regLive(state, mk.address) && r.hand === mk.hand.address && r.root === book.root(r.n) && r.seed === book.link(r.n))) {
+				this.maker = { hand: mk.hand, book };
+				if (this.cfg.swarm) { await this.startSwarm(state); return; }
+				this.followed = state; return;
+			}
+			// the keys this book signed with before it stopped: never used again
+			for (let i = Math.max(0, (r?.n ?? 0) - 2); i <= (r?.n ?? 0) + 2; i++) { try { const k = JSON.parse(this.store.noteGet('ticket-used:' + i) ?? '[]'); if (Array.isArray(k)) book.markUsed(i, k.filter((x) => Number.isSafeInteger(x))); } catch { /* none */ } }
+			book.onUse = (i, keys) => this.store.noteSet('ticket-used:' + i, JSON.stringify(keys));
+			this.maker = { hand: mk.hand, book };
+		}
+		if (this.cfg.swarm) { await this.startSwarm(state); return; }
+		const by = mk ? { address: mk.address, secret: '' } : this.cfg.validator ?? null;
 		// a key that is in the set, or on a host that can reach other validators (to wait for a seat); anything else just follows
-		if (!by || !(state.validators.includes(by.address) || this.net)) { this.followed = state; return; }
-		try {
+		if (!by || !(state.validators.includes(by.address) || this.net || mk)) { this.followed = state; return; }
+		if (!mk) try {
 			if (!(await verify(by.address, 'dzy-key-check', await sign(by.secret, 'dzy-key-check')))) throw new Error();
 		} catch { this.broken = 'The secret is not the key of that validator address'; return; }
+		if (this.cfg.vaultKey !== undefined && vaultKeyOf(this.cfg.vaultKey) === null) { this.broken = 'The vault key is not a valid key (64 hex digits)'; return; }
 		this.by = by;
-		this.seq = new Sequencer(state, by);
+		this.seq = new Sequencer(state, by, this.maker?.book);
 		// transactions that were accepted but not yet in a block when the node last stopped
 		for (const row of this.store.queueList()) {
 			try { await this.seq.submit(row.tx); } catch { this.store.queueDrop(row.seq); }
@@ -383,7 +462,7 @@ export class NodeCore {
 			block: (h) => { if (h < 1 || h > this.state.height) return null; const b = this.store.block(h); if (!b) return null; const next = h === this.state.height ? this.state.last : hashOf.get(h) ?? this.store.block(h + 1)?.prev ?? ''; hashOf.set(h, next); return { height: h, time: b.time, prev: b.prev, hash: next, receipts: b.txs.some((t) => t.type === 'evm.run') ? this.evmReceipts(h) : [] }; },
 			find: (hash) => { if (!/^[0-9a-f]{64}$/.test(hash)) return null; const m = this.evmAt.get(hash) ?? (this.store.noteGet('evmtx:' + hash) ?? '').split(':').map(Number); return m.length === 2 && Number.isSafeInteger(m[0]) ? { height: m[0], index: m[1] } : null; },
 			send: async (raw, gas) => {
-				if (this.by && this.seq) return this.sendOwn('evm.run', { raw, gas }); // carried by this validator's key, which gets its fee back out of the gas
+				if (this.by && this.seq && !this.maker) return this.sendOwn('evm.run', { raw, gas }); // carried by this validator's key, which gets its fee back out of the gas
 				if (!this.cfg.leader) throw new Error('This node cannot carry transactions');
 				const r = await fetch(this.cfg.leader.replace(/\/+$/, '') + '/evm', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendRawTransaction', params: ['0x' + raw] }), signal: AbortSignal.timeout(10_000) }), j = await r.json();
 				if (j?.error) throw new Error(j.error.message); return String(j.result);
@@ -403,6 +482,7 @@ export class NodeCore {
 	onBlock: (() => void) | null = null;
 	/** After every block (and at the start): take the part the current set of validators gives this node. */
 	private async after() {
+		if (this.sw) { await this.wake(250); return; }
 		try { this.onBlock?.(); } catch { /* a listener's trouble is never the chain's */ }
 		if (this.halted) { this.engine = null; return; }
 		if (this.alone) {
@@ -410,6 +490,11 @@ export class NodeCore {
 			if (this.state.sun) await this.collect();
 			if (this.seq!.waiting) await this.wake(this.blockMs);
 			else if (this.state.sun) await this.wake(60_000 - (Date.now() % 60_000) + 50); // the next chain minute
+			return;
+		}
+		if (this.maker) { // the raffle chain with several makers: passing blocks and branches between them is not built into the node yet
+			if (this.state.validators.includes(this.by!.address)) await this.checkIn(Date.now()).catch(() => {});
+			await this.wake(60_000);
 			return;
 		}
 		if (!this.net) { this.broken = 'The chain now has other validators, and this host cannot talk to them. Run this validator as a PC node with PEERS set.'; return; }
@@ -423,7 +508,7 @@ export class NodeCore {
 	private async collect() {
 		const by = this.by!;
 		for (const t of openTickets(this.seq!.state, by.address)) {
-			const tx = await signTx(by.secret, { chain: this.state.chain, from: by.address, nonce: this.seq!.pendingNonce(by.address) + 1, type: 'ticket.answer', data: t });
+			const tx = await this.signOwn({ chain: this.state.chain, from: by.address, nonce: this.seq!.pendingNonce(by.address) + 1, type: 'ticket.answer', data: t });
 			try { await this.seq!.submit(tx); this.store.queueAdd(tx); } catch { /* already waiting or collected */ }
 		}
 	}
@@ -431,6 +516,7 @@ export class NodeCore {
 	/** take a transaction for a coming block; must be called inside `one` */
 	private async accept(tx: Tx, relayed = false): Promise<string> {
 		if (this.halted) throw new Error(`This node stopped at block ${this.cfg.haltHeight} for a planned upgrade`);
+		if (this.sw) { await this.sw.onTx(tx); await this.flush(); await this.wake(this.cfg.swarmTickMs ?? 250); return txId(tx); } // the swarm: kept here, passed on, and a look soon
 		const id = await this.seq!.submit(tx);
 		this.store.queueAdd(tx);
 		if (this.alone) { await this.wake(this.blockMs); return id; }
@@ -442,13 +528,20 @@ export class NodeCore {
 	/** Single validator: the host calls this when the wake-up fires. Pack what is waiting into a block and store it.
 	    If storing fails the node marks itself broken and throws; the host must restart it from what is stored. */
 	async tick() {
+		if (this.sw) return this.swarmTick();
 		if (this.broken || !this.seq || !this.alone || this.halted) return;
 		const seq = this.seq;
 		await this.one(async () => {
 			if (!this.alone || this.halted) return;
+			// the raffle chain's switch-over: this account now runs a node started by contract, whose blocks need its ticket book.
+			// A validator node holding the account key has no book: it stops making blocks and the maker node takes over
+			if (!this.maker && raffleOn(seq.state, seq.state.height + 1) && regLive(seq.state, this.by!.address)) { this.handedOver = true; return; }
 			const round = roundOf(seq.state, seq.state.height + 1, this.by!.address); // 0 with one validator; else the first that is its turn
 			const block = round < 0 ? null : await seq.produce(Date.now(), round);
-			if (!block) return;
+			if (!block) { // asleep: look again next minute (Bitcoin's headers, prices and payments are still watched for)
+				if (this.state.sun) await this.wake(60_000 - (Date.now() % 60_000) + 50);
+				return;
+			}
 			const part = !!seq.state.heart; // the Heart upgrade's block may leave some waiting out: what still waits is kept by name, below
 			try { this.store.commit(block, seq.state, part ? 0 : block.txs.length); } catch (e) {
 				this.broken = 'Could not store a block'; // memory must never run ahead of what is stored
@@ -466,8 +559,8 @@ export class NodeCore {
 	private heightAt = 0; private resentAt = 0;
 	private newHeight() {
 		const h = this.state.height + 1, me = this.by!.address, vs = this.state.validators;
-		this.cands.clear(); this.heard.clear(); this.heightAt = Date.now();
-		if (!vs.includes(me)) { this.engine = null; return; } // standby: not in the set for this block
+		this.cands.clear(); this.heard.clear(); this.heightAt = Date.now(); this.activeAt = 0;
+		if (!vs.includes(me) || this.twin) { this.engine = null; return; } // standby: not in the set for this block (or stood down: twin)
 		let saved: { height: number; votes: Record<string, string | null>; memory: Memory } | null = null;
 		try { saved = JSON.parse(this.store.noteGet('consensus') ?? 'null'); } catch { /* start clean */ }
 		const mem = saved?.height === h ? saved : null;
@@ -545,7 +638,8 @@ export class NodeCore {
 		const eng = this.engine;
 		if (!eng) return; // on standby: blocks arrive by sync
 		if (m.height < eng.height || m.round > Math.max(eng.round, 0) + ROUNDS_AHEAD) return;
-		if (!this.state.validators.includes(m.from) || m.from === this.by!.address || typeof m.sig !== 'string') return;
+		if (!this.state.validators.includes(m.from) || typeof m.sig !== 'string') return;
+		if (m.from === this.by!.address) { await this.checkTwin(eng, m); return; }
 		const chain = this.first.chain;
 		if (m.kind === 'proposal') {
 			if (this.heard.has(this.keyOf(m)) || m.from !== eng.proposer(m.round) || !Number.isSafeInteger(m.validRound) || m.validRound < -1 || m.validRound >= m.round) return;
@@ -699,7 +793,7 @@ export class NodeCore {
 				if (!sig) continue;
 				this.attested.add(h.key);
 				if (this.attested.size > 5000) this.attested.clear();
-				const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'xoffer.attest', data: { id, key: h.key, tx: sig } });
+				const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'xoffer.attest', data: { id, key: h.key, tx: sig } });
 				await this.one(() => this.accept(tx));
 			} catch { this.attested.delete(h.key); /* the other chain did not answer, or the hold just ended: try again next time */ }
 		}
@@ -716,7 +810,7 @@ export class NodeCore {
 				const got = await confirm(nodes.map((n) => n.rpc), async (rpc) => { const n = await orderReceived(rpc, o, o.tx!); return n !== null && orderEnough(o, n) ? String(n) : null; });
 				if (!got) continue;
 				this.attested.add('order:' + id + ':' + o.tx);
-				const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'order.attest', data: { id, tx: o.tx, amount: Number(got) } });
+				const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'order.attest', data: { id, tx: o.tx, amount: Number(got) } });
 				await this.one(() => this.accept(tx));
 			} catch { this.attested.delete('order:' + id + ':' + o.tx); /* the other chain did not answer: next look */ }
 		}
@@ -760,7 +854,7 @@ export class NodeCore {
 					if (!claim && sunBuyProblem(buy)) { this.hints.delete(key); continue; }
 					this.attested.add('sun:' + key);
 					if (this.attested.size > 5000) this.attested.clear();
-					const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'sun.attest', data: { ...buy } });
+					const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'sun.attest', data: { ...buy } });
 					await this.one(() => this.accept(tx));
 					this.hints.delete(key);
 				} catch { this.attested.delete('sun:' + key); /* the other chain did not answer: try again next time */ }
@@ -798,7 +892,7 @@ export class NodeCore {
 	private roundMarked = new Set<string>();
 	private async xWatch(by: Signer, seq: Sequencer, now: number) {
 		const s = this.state, fast = !!(this.cfg.evmRpc || this.cfg.solanaRpc || this.cfg.priceRead);
-		const send = async (type: string, data: Record<string, unknown>) => { const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type, data }); await this.one(() => this.accept(tx)); };
+		const send = async (type: string, data: Record<string, unknown>) => { const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type, data }); await this.one(() => this.accept(tx)); };
 		// Up or Down: rounds whose start or end price is due now (in the 10 minutes after that moment)
 		const due = Object.entries(s.rounds ?? {}).flatMap(([k, r]) => {
 			const [, p, st] = k.split(':'), start = Number(st), at = !r.open ? start : !r.close ? start + Number(p) : null;
@@ -901,11 +995,161 @@ export class NodeCore {
 		this.checkinLook = now;
 		// it quotes the newest block it holds; without a public address it is a checker only (never drawn to make blocks)
 		const s = this.state, data = { seen: [s.height, s.last], ...(this.cfg.selfUrl ? { url: this.cfg.selfUrl } : {}), ...(s.heart && this.cfg.blockBytes ? { big: this.cfg.blockBytes } : {}) };
-		const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'node.checkin', data });
+		const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'node.checkin', data });
 		await this.one(() => this.accept(tx));
 	}
 	/** a transaction of this validator's own (the host asks: files it keeps) */
-	async sendOwn(type: string, data: Record<string, unknown>): Promise<string> { const by = this.by!, seq = this.seq!; return this.one(async () => this.accept(await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type, data }))); }
+	/** the key this node signs vault payouts with: its own vault key if set, else the one worked out from the validator's secret */
+	private async vaultSigningKey(): Promise<bigint> {
+		const own = this.cfg.vaultKey !== undefined ? vaultKeyOf(this.cfg.vaultKey) : null;
+		if (own === null && this.maker) throw new Error('This node holds no account key: set VAULT_KEY for vault payouts');
+		return own ?? evmKeyOf(this.by!.secret);
+	}
+	/* ------------------------------ the swarm ------------------------------ */
+	private async startSwarm(state: State) {
+		const mk = this.cfg.maker, m = this.maker;
+		this.by = mk ? { address: mk.address, secret: '' } : this.cfg.validator ?? null;
+		const me = m && mk && this.licensedHere(state) ? { address: mk.address, book: m.book } : null;
+		if (me) this.bookReady(state);
+		this.sw = new Swarm(state, this.swarmIO(), me, { ...(this.cfg.swarmHeartbeatMs ? { heartbeatMs: this.cfg.swarmHeartbeatMs } : {}) });
+		this.seq = new SwarmSeq(this.sw) as unknown as Sequencer;
+		await this.wake(200);
+	}
+	/** the book's used keys from disk, and from now on written there before each signature */
+	private bookReady(state: State) {
+		const mk = this.cfg.maker!, m = this.maker!, r = regOf(state, mk.address), n = r?.n ?? 0;
+		for (let i = Math.max(0, n - 2); i <= n + 2; i++) { try { const k = JSON.parse(this.store.noteGet('ticket-used:' + i) ?? '[]'); if (Array.isArray(k)) m.book.markUsed(i, k.filter((x) => Number.isSafeInteger(x))); } catch { /* none */ } }
+		m.book.onUse = (i, keys) => this.store.noteSet('ticket-used:' + i, JSON.stringify(keys));
+	}
+	private swarmIO(): SwarmIO {
+		return {
+			now: () => Date.now(),
+			peers: () => this.swarmPeers(),
+			send: (peer, msg) => { if (this.outbox.length < 2_000) this.outbox.push({ peer, msg }); },
+			fetch: async (peer, hash) => { try { const r = await this.getFrom(peer, `/swarm/block/${hash}`); return r?.block ?? null; } catch { return null; } },
+			storeFinal: (block, state) => {
+				this.store.commit(block, state, 0); this.store.noteSet('bh:' + state.last, String(block.height)); this.keepSnapshot(block, state);
+				try { this.onBlock?.(); } catch { /* a listener's trouble is never the chain's */ }
+			},
+			noteGet: (k) => this.store.noteGet(k), noteSet: (k, v) => this.store.noteSet(k, v),
+			report: (a, b) => { void this.reportDouble(a, b).catch(() => {}); },
+		};
+	}
+	/** whom to talk to: the host's network, the configured peers, and every licensed node's address on the chain (its check-in) */
+	swarmPeers(): string[] {
+		const s = this.sw ? this.sw.best() : this.state, self = (this.cfg.selfUrl ?? '').replace(/\/+$/, ''), out = new Set<string>();
+		for (const u of [...(this.net?.peers ?? []), ...(this.cfg.swarmPeers ?? [])]) out.add(u.replace(/\/+$/, ''));
+		for (const a of Object.keys(s.regs ?? {})) {
+			const u = s.nodes && Object.hasOwn(s.nodes, a) ? s.nodes[a].url : undefined;
+			if (u && regLive(s, a) && (this.cfg.allowLocalPeers || !/^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[)/i.test(u))) out.add(u.replace(/\/+$/, ''));
+		}
+		out.delete(self);
+		return [...out].filter((u) => /^https?:\/\/[^\s]+$/.test(u)).slice(0, 32);
+	}
+	private async getFrom(peer: string, path: string): Promise<any> {
+		if (this.net) return this.net.get(peer, path);
+		const r = await fetch(peer + path, { signal: AbortSignal.timeout(5_000) }); if (!r.ok) throw new Error(`${peer} answered ${r.status}`); return r.json();
+	}
+	/** send what the swarm wants passed on */
+	private async flush() {
+		const out = this.outbox.splice(0); if (!out.length) return;
+		const from = this.cfg.selfUrl;
+		await Promise.allSettled(out.map(async ({ peer, msg }) => {
+			// transactions go through the door every node has (/tx: an old-style node making blocks takes them too); blocks to /swarm
+			const [path, body] = msg.kind === 'tx' ? ['/tx', { tx: msg.tx }] : ['/swarm', { msg, from }];
+			if (this.net) { this.net.post(peer, path, body); return; }
+			await fetch(peer + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(5_000) }).catch(() => {});
+		}));
+	}
+	/** one look: a node licensed since starts making blocks; catch up from a peer now and then; make a block if it is our turn */
+	private async swarmTick() {
+		const sw = this.sw!;
+		if (this.broken || this.halted) return;
+		await this.one(async () => {
+			const mk = this.cfg.maker, m = this.maker;
+			if (mk && m && !sw.maker && this.licensedHere(sw.best())) { this.bookReady(sw.best()); sw.setMaker({ address: mk.address, book: m.book }); this.by = { address: mk.address, secret: '' }; }
+			await this.swarmPull();
+			await sw.tick();
+		});
+		await this.flush();
+		const busy = sw.waiting().length > 0 || sw.forks.chain().some((b) => b.txs.length > 0); // (payments not final yet)
+		await this.wake(busy ? this.cfg.swarmTickMs ?? 250 : this.cfg.swarmIdleMs ?? 2_000);
+	}
+	/** every 2 s, ask one peer how far it is; if it is ahead, take its blocks (from its stored ones when far behind) */
+	private async swarmPull() {
+		const sw = this.sw!, now = Date.now();
+		if (now - this.pullAt < 2_000) return;
+		this.pullAt = now;
+		const peers = this.swarmPeers(); if (!peers.length) return;
+		const peer = peers[Math.floor(Math.random() * peers.length)];
+		let info: any; try { info = await this.getFrom(peer, '/'); } catch { return; }
+		const h = Number(info?.height), last = typeof info?.last === 'string' ? info.last : '';
+		if (!Number.isSafeInteger(h) || h <= sw.forks.best().height && (!last || sw.forks.has(last) || h < sw.forks.best().height)) return;
+		if (h > sw.forks.best().height) { // behind: its stored blocks, page by page (every node has /blocks, swarm or not)
+			for (let pages = 0; pages < 10 && !this.stopped; pages++) {
+				const from = sw.forks.best().height + 1, page = await this.getFrom(peer, `/blocks?from=${from}&limit=50`).catch(() => null), list: Block[] = Array.isArray(page?.blocks) ? page.blocks : [];
+				if (!list.length) break;
+				for (const b of list) await sw.onBlock(b, peer);
+				if (sw.forks.best().height < from) break;
+			}
+		}
+		if (last && !sw.forks.has(last)) { const b = await this.getFrom(peer, `/swarm/block/${last}`).then((r) => r?.block ?? null, () => null); if (b) await sw.onBlock(b, peer); }
+	}
+	/** two blocks by one node on the same parent: this node sends the proof (a duty its hand key signs, free) */
+	private async reportDouble(a: Block, b: Block) {
+		if (!this.maker || !this.by || !this.sw) return;
+		const head = (x: Block) => { const { txs: _t, commit: _c, ...h } = x; return h; };
+		const tx = await this.signOwn({ chain: this.first.chain, from: this.by.address, nonce: this.seq!.pendingNonce(this.by.address) + 1, type: 'ticket.evidence', data: { a: head(a), b: head(b) } as never });
+		await this.one(() => this.accept(tx)).catch(() => {});
+	}
+	/** a block this node holds by its hash (a final one from disk) */
+	private blockByHash(hash: string): Block | null {
+		const b = this.sw?.forks.blockOf(hash); if (b) return b;
+		const h = Number(this.store.noteGet('bh:' + hash)); return Number.isSafeInteger(h) && h > 0 ? this.store.block(h) : null;
+	}
+	/** is this node a licensed vault signer: its account's live node names this node's own vault key on the chain? */
+	private async vaultSignerHere(s: State): Promise<boolean> {
+		const a = this.cfg.maker?.address, r = a ? regOf(s, a) : null;
+		if (!a || !r?.vault || !regLive(s, a) || this.cfg.vaultKey === undefined) return false;
+		const k = vaultKeyOf(this.cfg.vaultKey); return k !== null && evmAddressOf(k) === r.vault;
+	}
+	/** ask this node and its peers (the swarm's, the network's, and every licensed node's address on the chain) for `path`, and
+	    keep the answers `ok` accepts (each checks the payout or change on its own copy of the chain before it signs) */
+	private async gather<T extends { signer: string }>(path: string, ok: (x: any) => boolean): Promise<T[]> {
+		const out: T[] = [], self = await this.handle({ method: 'GET', path: path.split('?')[0], query: new URLSearchParams(path.split('?')[1] ?? ''), body: '', auth: '', ip: 'local' }).catch(() => null);
+		if (self?.status === 200 && ok(self.body)) out.push(self.body as T);
+		const peers = [...new Set([...this.swarmPeers(), ...(this.net?.peers ?? [])])].slice(0, 32);
+		const answers = await Promise.allSettled(peers.map((p) => this.getFrom(p, path)));
+		for (const a of answers) if (a.status === 'fulfilled' && ok(a.value)) out.push(a.value as T);
+		return sortSigs(out) as T[];
+	}
+	/** keep only signatures from the vault's current signers (it refuses any other), when this node can read the vault */
+	private async forVault(net: string, vault: string, sigs: { signer: string; sig: string }[]) {
+		const nodes = net ? eachInTurn(this.nodesOf(net).map((n) => n.rpc)) : null;
+		if (!nodes) return sigs;
+		try { const set = new Set(decodeSigners(await nodes('eth_call', [{ to: vault, data: '0x' + SIGNERS_SELECTOR }, 'latest'])).keys.map((k) => k.toLowerCase())); return sigs.filter((x) => set.has(x.signer.toLowerCase())); } catch { return sigs; }
+	}
+	/** does the chain hold this node's own keys, licensed and live, for its account? */
+	private licensedHere(st: State): boolean {
+		const mk = this.cfg.maker, m = this.maker, r = mk && m ? regOf(st, mk.address) : null;
+		return !!r && regLive(st, mk!.address) && r.hand === m!.hand.address && r.root === m!.book.root(r.n) && r.seed === m!.book.link(r.n);
+	}
+	/** a following self-keyed node, licensed now: it takes part in making blocks (no restart, no setting changed) */
+	private async becomeMaker() {
+		const mk = this.cfg.maker!, m = this.maker!, r = regOf(this.followed, mk.address)!, by = { address: mk.address, secret: '' };
+		for (let i = Math.max(0, r.n - 2); i <= r.n + 2; i++) { try { const k = JSON.parse(this.store.noteGet('ticket-used:' + i) ?? '[]'); if (Array.isArray(k)) m.book.markUsed(i, k.filter((x) => Number.isSafeInteger(x))); } catch { /* none */ } }
+		m.book.onUse = (i, keys) => this.store.noteSet('ticket-used:' + i, JSON.stringify(keys));
+		this.by = by; this.seq = new Sequencer(this.followed, by, m.book);
+		await this.after().catch(() => {});
+	}
+	/** Sign one of this node's own transactions. A maker node (the raffle chain) has no account key: it signs with its hand
+	    key, and only its duties; anything else is for the owner's wallet. */
+	private async signOwn(t: Omit<Tx, 'sig' | 'payerSig'>): Promise<Tx> {
+		if (!this.maker) return signTx(this.by!.secret, t);
+		if (!NODE_DUTIES.has(t.type)) throw new Error(`This node holds no account key: ${t.type} is signed from the owner's wallet`);
+		return signTx(this.maker.hand.secret, { ...t, signer: this.maker.hand.address });
+	}
+	async sendOwn(type: string, data: Record<string, unknown>): Promise<string> { const by = this.by!, seq = this.seq!; return this.one(async () => this.accept(await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type, data }))); }
 	/** checkers: a follower given a staked key (its `checker`) says a few times an hour which block it checked last, by
 	    a transaction the caller sends to the node it follows. It gives no public address: a follower makes no blocks.
 	    Nothing while it has seen trouble (an alert): it only vouches for a chain it has checked. */
@@ -938,7 +1182,7 @@ export class NodeCore {
 				}
 				const headers: string[] = [];
 				for (let h = from; h <= Math.min(top, from + 9); h++) headers.push(await rpc('header', [await rpc('hashAt', [h])]));
-				const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'sun.btc', data: { height: from, headers } });
+				const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'sun.btc', data: { height: from, headers } });
 				await this.one(() => this.accept(tx));
 				return;
 			} catch { /* that Bitcoin node did not answer, or the chain refused: the next node */ }
@@ -994,24 +1238,72 @@ export class NodeCore {
 		this.go(async () => {
 			const by = this.by!, s = this.seq!;
 			try {
-				const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: s.pendingNonce(by.address) + 1, type: 'evidence', data: { a: vote(other), b: vote(m) } });
+				const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: s.pendingNonce(by.address) + 1, type: 'evidence', data: { a: vote(other), b: vote(m) } });
 				await this.accept(tx);
 			} catch { /* e.g. this validator's account cannot pay the fee, or the cheater has nothing staked: nothing to do */ }
 		});
+	}
+
+	/** why this validator has stopped voting, or '': another copy of its key is voting. Two copies of one key sooner or
+	    later sign two different votes in one place, which the chain punishes (part of the stake, and the seat for good).
+	    So the moment a vote signed with our own key turns up that we never cast, we stand down until restarted. */
+	private twin = '';
+	private async checkTwin(eng: Engine, m: Msg) {
+		// only votes: each is written down before it is sent, so our own, passed back by others (even after a restart), are known
+		if (m.kind !== 'vote' || (m.type !== 'prevote' && m.type !== 'precommit') || m.height !== eng.height || (m.block !== null && typeof m.block !== 'string')) return;
+		const k = `${m.round}:${m.type}`;
+		if (k in this.mine && this.mine[k] === m.block) return;
+		if (!(await verify(m.from, voteMessage(this.first.chain, m.type, m.height, m.round, m.block), m.sig))) return; // not our signature at all: anyone can claim a name
+		this.twin = `Another copy of this validator's key is voting (block ${m.height}): this node has stopped voting. Run the key in one place only, then restart this node.`;
+		this.alert ||= this.twin;
+		this.engine = null;
+	}
+
+	/* A quiet chain with several validators: nothing arrives, so nothing starts the next block. Once the chain sleeps
+	   when idle, each validator starts the height itself when the Sun has waited SLEEP.idleMinutes (or a draw is ready),
+	   as the single validator does; if the proposer is away, the usual rounds pass the turn on. */
+	private beat(now: number) {
+		const eng = this.engine;
+		if (!eng || eng.started || eng.decided || !this.seq || !sleepOn(this.seq.state)) return;
+		if (Math.floor(now / 60_000) - this.seq.state.sun!.stamp >= (drawDue(this.seq.state) ? 1 : SLEEP.idleMinutes)) eng.start(0);
+	}
+
+	/* How often to talk. While a height is being agreed, as often as set; when nothing is happening, or a height has
+	   been stuck for long (too many validators away), thirty times more rarely: a message from a node that is ahead still
+	   brings the missing blocks at once. */
+	private activeAt = 0; private askedAt = 0; private saidAt = 0;
+	private quietMs() { return this.ms('sync') * 30; }
+	/** how long the height now being agreed has been under way (-1: none is) */
+	private activeFor(now: number) {
+		const eng = this.engine;
+		if (!eng?.started || eng.decided) return -1;
+		this.activeAt ||= now;
+		return now - this.activeAt;
 	}
 
 	/** now and then, repeat what we said this height: a message lost on the way must not stall the chain */
 	private gossipLoop() {
 		if (this.stopped || this.broken) return;
 		this.go(async () => {
-			const eng = this.engine;
-			if (eng?.started && !eng.decided) for (const m of this.heard.values()) if (m.from === this.by!.address && m.round >= eng.round - 1) this.spread(m);
+			const eng = this.engine, now = Date.now(), long = this.activeFor(now);
+			if (!eng || long < 0 || (long >= this.quietMs() && now - this.saidAt < this.ms('gossip') * 15)) return;
+			this.saidAt = now;
+			for (const m of this.heard.values()) if (m.from === this.by!.address && m.round >= eng.round - 1) this.spread(m);
 		});
 		this.net!.timer(this.ms('gossip'), () => this.gossipLoop());
 	}
 	private syncLoop() {
 		if (this.stopped || this.broken) return;
-		void this.sync();
+		this.go(async () => {
+			const now = Date.now();
+			this.beat(now);
+			const long = this.activeFor(now);
+			// not voting (standing by for a seat, a lone leader, stood down): blocks only come by asking, so as often as ever
+			const every = !this.engine || (long >= 0 && long < this.quietMs()) ? 0 : this.quietMs();
+			if (now - this.askedAt < every) return;
+			this.askedAt = now;
+			void this.sync();
+		});
 		this.net!.timer(this.ms('sync'), () => this.syncLoop());
 	}
 	/** if another validator is ahead, fetch the blocks we miss; each one is checked in full before it is taken */
@@ -1046,7 +1338,7 @@ export class NodeCore {
 	    history is not suspicious by itself, but its newest block must be the very block we hold at that height. */
 	follow(get: (path: string) => Promise<any>, opts: { behindOk?: boolean; label?: string } = {}): Promise<number> {
 		if (this.broken) return Promise.reject(new Error(this.broken));
-		if (this.seq) return Promise.reject(new Error('A validator does not follow'));
+		if (this.seq) return this.maker ? Promise.resolve(0) : Promise.reject(new Error('A validator does not follow')); // (a node that became a maker stops following)
 		const who = opts.label ?? 'the node we follow';
 		return this.one(async () => {
 			let added = 0;
@@ -1058,15 +1350,21 @@ export class NodeCore {
 					if (this.halted) return added;
 					let next: State;
 					try { next = await verifyBlock(this.followed, b, Date.now()); } catch (e) {
-						this.alert ||= `Block ${Number(b?.height)} from ${who} breaks the rules: ${(e as Error).message}`;
+						// dated a little past our clock: most often this computer's clock is behind. Refused all the same and asked
+						// for again at the next look, but no proof of anything, so no lasting alarm (which would also end
+						// check-ins). Far ahead (CLOCK_DOUBT) is no clock's drift: that block lies about the time
+						if ((e as Error).message === 'the block is dated in the future' && Number(b?.time) <= Date.now() + CLOCK_DOUBT) this.clock = `Block ${Number(b?.height)} from ${who} is dated ahead of this computer's clock: check the clock`;
+						else this.alert ||= `Block ${Number(b?.height)} from ${who} breaks the rules: ${(e as Error).message}`;
 						return added;
 					}
 					next = commit(next);
 					this.store.commit(b, next, 0);
 					this.keepSnapshot(b, next);
-					this.followed = next; added++;
+					this.followed = next; added++; this.clock = '';
 				}
 			}
+			// a self-keying node whose owner has just licensed it (node.register / node.move with its keys): it makes blocks from here on
+			if (this.maker && !this.seq && this.cfg.maker && this.licensedHere(this.followed)) { await this.becomeMaker(); return added; }
 			const info = await get('/'), h = Number(info?.height);
 			if (h === this.followed.height && info?.last !== this.followed.last) this.alert ||= `${who} shows a different block ${h} than the one we hold: history was changed`;
 			else if (h < this.followed.height) {
@@ -1078,6 +1376,31 @@ export class NodeCore {
 			}
 			return added;
 		});
+	}
+
+	/** A node that started at a snapshot fetches the history before it, newest first: each block must be the very one the
+	    block after it names, with the transactions its hash covers, down to a block 1 that follows the genesis. So the
+	    trust in the snapshot's block reaches all of it. Returns how many it took (0: nothing is missing). */
+	async backfill(get: (path: string) => Promise<any>, limit = 1_000): Promise<number> {
+		const mark = this.store.noteGet('trusted');
+		if (!mark || !this.store.fill || this.broken) return 0;
+		let low = Number(this.store.noteGet('low') ?? JSON.parse(mark).height), took = 0, chunk = 100;
+		let next = this.store.block(low);
+		if (!next) throw new Error(`Block ${low} is missing`);
+		try {
+			while (low > 1 && took < limit) {
+				const from = Math.max(1, low - chunk), page = await get(`/blocks?from=${from}&limit=${low - from}`);
+				const list: Block[] = (Array.isArray(page?.blocks) ? (page.blocks as Block[]) : []).filter((b) => b?.height >= from && b.height < low).sort((a, b) => b.height - a.height);
+				if (list[0]?.height !== low - 1) { if (!list.length || chunk === 1) throw new Error(`Block ${low - 1} was not given`); chunk = Math.max(1, Math.floor(chunk / 2)); continue; } // a page cut short: ask for less
+				for (const b of list) {
+					if (b.height !== low - 1) break;
+					if ((await blockHash(this.first.chain, b)) !== next.prev || !(await txsMatch(b))) throw new Error(`Block ${b.height} is not the one block ${low} follows`);
+					if (b.height === 1 && b.prev !== this.first.last) throw new Error('Block 1 does not follow the genesis');
+					this.store.fill(b); next = b; low = b.height; took++;
+				}
+			}
+		} finally { if (took) this.store.noteSet('low', String(low)); }
+		return took;
 	}
 
 	/* ------------------------------ the API ------------------------------ */
@@ -1109,7 +1432,7 @@ export class NodeCore {
 				const h = b.heights?.[Number(bi[2])], tx = h === undefined ? null : this.store.block(h)?.txs.find((t) => t.type === 'blob.part' && t.data.id === bi[1] && t.data.n === Number(bi[2])); // a part, out of its block: any host can rebuild a small file
 				return tx?.side ? { status: 200, body: { height: h, n: Number(bi[2]), b: tx.side } } : { status: 404, body: { error: 'This node does not keep that part' } };
 			}
-			if (path === '/blobprice') { const n = Math.min(512_000_000, Math.max(1, Math.floor(Number(req.query.get('bytes'))) || 1)), y = Math.min(BLOB.maxYears, Math.max(1, Math.floor(Number(req.query.get('years'))) || 1)), c = (k: 'in' | 'out') => ({ usd: usdFor(k, n, y), dzy: usdCost(s, NATIVE, usdFor(k, n, y)) }); return { status: 200, body: { bytes: n, years: y, held: BLOB.bond, in: c('in'), out: c('out') } }; }
+			if (path === '/blobprice') { const n = Math.min(512_000_000, Math.max(1, Math.floor(Number(req.query.get('bytes'))) || 1)), y = Math.min(BLOB.maxYears, Math.max(1, Math.floor(Number(req.query.get('years'))) || 1)), mo = req.query.get('months') ? Math.min(NFT_UP.maxMonths, Math.max(1, Math.floor(Number(req.query.get('months'))) || 1)) : 0, nb = nftUpOn(s, s.height + 1) ? blocksOf(n) : n, u = (k: 'in' | 'out') => (mo ? usdForMonths(k, nb, mo) : usdFor(k, nb, y)), c = (k: 'in' | 'out') => ({ usd: u(k), dzy: usdCost(s, NATIVE, u(k)) }); return { status: 200, body: { bytes: n, ...(mo ? { months: mo } : { years: y }), held: BLOB.bond, in: c('in'), out: c('out') } }; } // months: the price by the month (it is taken from the NFT upgrade on)
 			if (path === '/layers') return { status: 200, body: Object.fromEntries(Object.entries(s.layers ?? {}).slice(-500).map(([id, l]) => [id, { name: l.name, kind: l.kind, asset: l.asset, by: l.by, held: l.held, bond: l.bond, posted: l.posted, counts: l.fin, wait: l.wait, dead: l.dead ?? null }])) };
 			const ly = path.match(/^\/layer\/(l[0-9a-f]{16})(?:\/(\d{1,12}))?$/);
 			if (ly) {
@@ -1119,7 +1442,7 @@ export class NodeCore {
 				const b = s.lbatches && Object.hasOwn(s.lbatches, ly[1] + '/' + ly[2]) ? s.lbatches[ly[1] + '/' + ly[2]] : null, dp = s.ldeps && Object.hasOwn(s.ldeps, ly[1] + '/' + ly[2]) ? s.ldeps[ly[1] + '/' + ly[2]] : null;
 				return { status: 200, body: { batch: b, deposit: dp } };
 			}
-			if (path === '/') return { status: 200, body: { name: 'Dznye', chain: s.chain, coin: NATIVE, authority: s.authority, validators: s.validators, needed: fewestSigners(s), power: ((w) => ({ total: w.total, needed: w.need }))(weights(s)), staked: !!s.staked, fee: s.fee ?? 0, height: s.height, last: s.last, time: s.time, snapshot: ((n) => (n ? { height: n.block.height, hash: n.state.last } : undefined))(this.snapshot()), role: this.halted ? 'halted' : this.seq ? (this.alone ? 'leader' : this.engine ? 'validator' : 'standby') : 'follower', haltHeight: this.cfg.haltHeight || undefined, waiting: this.seq?.waiting ?? 0, alert: this.alert || undefined, leader: this.seq ? undefined : this.cfg.leader, sun: s.sun ? true : undefined, operator: this.cfg.operator } };
+			if (path === '/') return { status: 200, body: { name: 'Dznye', chain: s.chain, coin: NATIVE, authority: s.authority, validators: s.validators, needed: fewestSigners(s), power: ((w) => ({ total: w.total, needed: w.need }))(weights(s)), staked: !!s.staked, fee: s.fee ?? 0, height: s.height, last: s.last, time: s.time, snapshot: ((n) => (n ? { height: n.block.height, hash: n.state.last } : undefined))(this.snapshot()), role: this.halted ? 'halted' : this.seq ? (this.alone ? 'leader' : this.engine ? 'validator' : 'standby') : 'follower', haltHeight: this.cfg.haltHeight || undefined, waiting: this.seq?.waiting ?? 0, alert: this.alert || undefined, clock: this.clock || undefined, leader: this.seq ? undefined : this.cfg.leader, sun: s.sun ? true : undefined, operator: this.cfg.operator } };
 			// on a chain with the Sun, the genesis settings travel with it, so a follower can build the very same first state
 			if (path === '/genesis') return { status: 200, body: this.cfg.sun ? { ...this.first, sunGenesis: this.cfg.sun } : this.first };
 			// the Sun: where the 12,000,000 DZY are, every rule and number, and one account's locks, raffle and deposit
@@ -1284,18 +1607,56 @@ export class NodeCore {
 			if (path === '/exchange') return { status: 200, body: { ...exchangeView(s), watcher: this.by ? this.xStatus : undefined } };
 			// a validator's part in paying a sell-back from an Ethereum-style vault: its signer address, and its signature on a
 			// real, unpaid payout to a listed vault (anyone collects them from more than two thirds of the validators and submits)
-			if (path === '/exchange/signer') return this.by ? { status: 200, body: { validator: this.by.address, evm: await evmSignerOf(this.by.secret) } } : { status: 404, body: { error: 'This node holds no validator key' } };
+			if (path === '/swarm/tip') { if (!this.sw) return { status: 404, body: { error: 'This node does not run in the swarm' } }; return { status: 200, body: { best: this.sw.forks.best(), final: this.sw.forks.final(), maker: this.sw.maker, peers: this.swarmPeers().length, stats: this.sw.stats, waiting: this.sw.waiting().length } }; }
+			const swb = path.match(/^\/swarm\/block\/([0-9a-f]{64})$/);
+			if (swb) { const b = this.blockByHash(swb[1]); return b ? { status: 200, body: { block: b } } : { status: 404, body: { error: 'No such block here' } }; }
+			// a maker node's license request: what its owner approves from the wallet (node.register, or node.move for a new machine).
+			// Public values only: the node's keys never leave it
+			if (path === '/license') {
+				if (!this.maker || !this.cfg.maker) return { status: 404, body: { error: 'This node is not a maker node' } };
+				const r = regOf(s, this.cfg.maker.address), live = !!r && regLive(s, this.cfg.maker.address) && r.hand === this.maker.hand.address;
+				const ask = { root: this.maker.book.root(0), seed: this.maker.book.seed, hand: this.maker.hand.address, ...(this.cfg.vaultKey ? { vault: evmAddressOf(vaultKeyOf(this.cfg.vaultKey)!) } : {}) };
+				return { status: 200, body: { account: this.cfg.maker.address, licensed: live, ...(live ? { term: { endsAtChainMinute: r!.end, blocks: r!.n } } : { ask: r ? { type: 'node.move', data: ask } : { type: 'node.register', data: { ...ask, fromStake: true, days: 365 } }, note: 'The owner signs this from the wallet (choose the stake and the term). Nothing else is needed.' }) } };
+			}
+			if (path === '/exchange/signer' && this.maker && this.cfg.vaultKey === undefined) return { status: 404, body: { error: 'This node holds no account key: it signs vault payouts only with a VAULT_KEY of its own' } };
+			if (path === '/exchange/signer') return this.by ? { status: 200, body: { validator: this.by.address, evm: evmAddressOf(await this.vaultSigningKey()), ownVaultKey: this.cfg.vaultKey !== undefined } } : { status: 404, body: { error: 'This node holds no validator key' } };
+			if (path === '/exchange/signers') return { status: 200, body: { ...vaultSigners(s), note: 'who signs vault payouts, as the chain says: every live licensed node that named a vault key, by its stake' } };
+			const xs = path.match(/^\/exchange\/signers-(sig|all)\/([a-z]+)$/);
+			if (xs) { // bring a vault on network xs[2] to the chain's signers: this node's signature, or all of them collected with the call
+				const net = xs[2], vault = exchangeVaults(s)[net], chain = EVM[net], setId = Number(req.query?.get('setId'));
+				if (!vault || !chain) return { status: 400, body: { error: `no vault is listed on ${net}` } };
+				if (!Number.isSafeInteger(setId) || setId < 1) return { status: 400, body: { error: 'name the vault\'s current set: setId' } };
+				const want = vaultSigners(s); if (!want.keys.length) return { status: 400, body: { error: 'no licensed node has named a vault key yet' } };
+				const r = { chainId: chain.id, vault, setId, keys: want.keys, powers: want.powers };
+				if (xs[1] === 'sig') {
+					if (!(this.by && s.validators.includes(this.by.address) && (this.cfg.vaultKey || this.by.secret)) && !(await this.vaultSignerHere(s))) return { status: 404, body: { error: 'This node is not a vault signer' } };
+					return { status: 200, body: { ...want, ...signSignersWith(await this.vaultSigningKey(), r) } };
+				}
+				const got = await this.gather<{ signer: string; sig: string }>(`/exchange/signers-sig/${net}?setId=${setId}`, (x) => typeof x?.sig === 'string' && JSON.stringify(x.keys) === JSON.stringify(want.keys));
+				const sigs = await this.forVault(net, vault, got);
+				return { status: 200, body: { ...want, signers: sigs.map((x) => x.signer), data: setSignersCall(want.keys, want.powers, sigs.map((x) => x.sig)), to: vault } };
+			}
+			const xall = path.match(/^\/exchange\/release-all\/(p[0-9a-f]{16})$/);
+			if (xall) { // every signature this node can gather for a payout (its own and its peers'), and the vault call ready to send
+				const setId = Number(req.query?.get('setId')), r = releaseFor(s, xall[1], setId);
+				if ('error' in r) return { status: 400, body: { error: r.error } };
+				const got = await this.gather<{ signer: string; sig: string }>(`/exchange/release/${xall[1]}?setId=${setId}`, (x) => typeof x?.sig === 'string' && x.id32 === r.id32 && String(x.amount) === r.amount.toString() && String(x.to).toLowerCase() === r.to.toLowerCase());
+				const sigs = await this.forVault(s.xpays?.[xall[1]]?.net ?? '', r.vault, got);
+				return { status: 200, body: { ...r, amount: r.amount.toString(), signers: sigs.map((x) => x.signer), data: releaseCall(r, sigs.map((x) => x.sig)), to: r.vault } };
+			}
 			const xr = path.match(/^\/exchange\/release\/(p[0-9a-f]{16})$/);
 			if (xr) {
-				if (!this.by || !s.validators.includes(this.by.address)) return { status: 404, body: { error: 'This node is not a validator now' } };
+				const licensedSigner = await this.vaultSignerHere(s);
+				if (!(this.by && s.validators.includes(this.by.address)) && !licensedSigner) return { status: 404, body: { error: 'This node is not a validator now, nor a licensed vault signer' } };
 				if (s.xpays && Object.hasOwn(s.xpays, xr[1]) && s.xpays[xr[1]].net === 'sol') { // the Solana vault: an Ed25519 signature by this validator's own key
 					const r = solReleaseFor(s, xr[1], Number(req.query?.get('setId')), USDC_MINT);
 					if ('error' in r) return { status: 400, body: { error: r.error } };
+					if (this.maker || !this.by) return { status: 404, body: { error: 'This node holds no account key: the Solana vault needs a key of its own (not built yet)' } };
 					return { status: 200, body: { ...r, amount: r.amount.toString(), signer: this.by.address, ...(await signSolRelease(this.by.secret, r)) } };
 				}
 				const r = releaseFor(s, xr[1], Number(req.query?.get('setId')));
 				if ('error' in r) return { status: 400, body: { error: r.error } };
-				const { signer, sig } = await signRelease(this.by.secret, r);
+				const { signer, sig } = signReleaseWith(await this.vaultSigningKey(), r);
 				return { status: 200, body: { ...r, amount: r.amount.toString(), signer, sig } };
 			}
 			const xa = path.match(/^\/exchange\/([0-9a-f]{64})$/);
@@ -1406,13 +1767,13 @@ export class NodeCore {
 			try {
 				if (net === 'sol') why = await checkSolVault(nodes, address, [by.address], await solPda([new TextEncoder().encode('config')], address));
 				else if (EVM[net]) {
-					why = await checkEvmVault(nodes, address, [await evmSignerOf(by.secret)]);
+					why = await checkEvmVault(nodes, address, [evmAddressOf(await this.vaultSigningKey())]);
 					if (!why && from !== undefined && !(Number.isSafeInteger(from) && from >= 0 && from <= Number(BigInt(await nodes('eth_blockNumber', []))))) why = 'bad block';
 				} else why = `no vault can be listed on ${net} yet`;
 			} catch (e) { why = `could not read ${net}: ${(e as Error).message}`; }
 			if (why) return { status: 400, body: { error: why } };
 			try {
-				const tx = await signTx(by.secret, { chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'x.vault', data: { net, address, ...(from !== undefined ? { from } : {}) } });
+				const tx = await this.signOwn({ chain: this.first.chain, from: by.address, nonce: seq.pendingNonce(by.address) + 1, type: 'x.vault', data: { net, address, ...(from !== undefined ? { from } : {}) } });
 				return { status: 200, body: { ok: true, id: await this.one(() => this.accept(tx)) } };
 			} catch (e) { return { status: 400, body: { error: (e as Error).message } }; }
 		}
@@ -1449,10 +1810,31 @@ export class NodeCore {
 		if (!body || typeof body !== 'object') return { status: 400, body: { error: 'Bad JSON' } };
 
 		// validators talking to each other; every message is signed, and unsigned or unknown senders are ignored
+		if (path === '/swarm') { // a block or a transaction passed on by a peer
+			if (!this.sw) return { status: 404, body: { error: 'This node does not run in the swarm' } };
+			const from = typeof body?.from === 'string' && this.swarmPeers().includes(body.from.replace(/\/+$/, '')) ? body.from.replace(/\/+$/, '') : undefined;
+			this.go(async () => { await this.sw!.receive(body.msg as SwarmMsg, from); await this.flush(); });
+			return { status: 200, body: { ok: true } };
+		}
 		if (path === '/consensus' && !this.alone) { this.go(() => this.onMessage(body.msg as Msg)); return { status: 200, body: { ok: true } }; }
 		if (path === '/tx') {
 			try { return { status: 200, body: { ok: true, id: await this.one(() => this.accept(body.tx as Tx, relayed)) } }; } catch (e) { return { status: 400, body: { error: (e as Error).message } }; }
 		}
 		return { status: 404, body: { error: 'Not found' } };
 	}
+}
+
+/** The swarm in place of the sequencer: what the rest of the node asks of one (its state, the waiting room, the next nonce) */
+class SwarmSeq {
+	private readonly sw: Swarm;
+	constructor(sw: Swarm) { this.sw = sw; }
+	get state(): State { return this.sw.best(); }
+	get ahead(): State { return this.sw.best(); }
+	get waiting(): number { return this.sw.waiting().length; }
+	get waitingTxs(): readonly Tx[] { return this.sw.waiting(); }
+	pendingNonce(a: string): number { let n = nonceOf(this.sw.best(), a); for (const t of this.sw.waiting()) if (t.from === a && t.nonce > n) n = t.nonce; return n; }
+	async submit(tx: Tx): Promise<string> { await this.sw.onTx(tx); return txId(tx); }
+	produce(): Promise<Block | null> { return Promise.resolve(null); }
+	propose(): never { throw new Error('the swarm makes its own blocks'); }
+	adopt(): never { throw new Error('the swarm makes its own blocks'); }
 }

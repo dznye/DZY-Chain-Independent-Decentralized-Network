@@ -27,8 +27,8 @@ On first start it creates its own key in the data folder. Once that address hold
 and the node becomes a checker (a Guardian): a few times an hour it records which block it checked, for free, and on
 days it was active it shares the Guardians' 5% of every fee, by stake x time.
 
-To also make blocks (a validator: a place staked, 69 DZY at first, plus a public address), see
-[validator.md](validator.md).
+To also make blocks (a node licensed from your wallet, 69 DZY at first, plus a public address; no account key on the
+machine), see [validator.md](validator.md).
 
 ## Options
 

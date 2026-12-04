@@ -1,6 +1,6 @@
 # DZY Chain
 
-**An independent blockchain anyone can run from a laptop.** Payments are final in under a second and cost a tiny fraction of a cent. Names, tokens, creator payments and swaps with other chains are built in. Open to everyone: install a node and you're part of the network.
+**An independent blockchain anyone can run from a laptop.** Payments land in a block within seconds and cost a tiny fraction of a cent. Names, tokens, creator payments and swaps with other chains are built in. Open to everyone: install a node and you're part of the network.
 
 ## Start in one line
 
@@ -25,18 +25,40 @@ The node makes its own key, copies the chain and checks every block. Send it 1 D
 | | Bitcoin | Ethereum | Solana | **DZY** |
 |---|---|---|---|---|
 | Run a full node | Hundreds of GB, a day or more to sync | Over 1 TB, specialised setup | Data-centre hardware | **Any laptop, synced in minutes** |
-| Payment final | About an hour | About 13 minutes | Seconds | **Under a second (one block), never reversed** |
+| Payment final | About an hour | About 13 minutes | Seconds | **12 blocks after its own, never reversed** |
 | Typical fee | Cents to dollars | Cents to dollars | A fraction of a cent | **About $0.00002** |
 | Names (@you) | No | Separate service | Separate service | **Built in** |
 | Your own token | No | Write and audit a contract | Deploy a program | **One transaction** |
 | Sell to fans, tips, editions | Apps on top | Apps on top | Apps on top | **Built in** |
-| Swap with other chains | Bridges, exchanges | Bridges, exchanges | Bridges, exchanges | **Built-in vaults for ETH, USDC, USDT, SOL, BNB and more** |
+| Swap with other chains | Bridges, exchanges | Bridges, exchanges | Bridges, exchanges | **One price in dollars; pay with USDC, USDT, ETH, BTC or SOL, or any token your wallet converts first** |
+| Keys on servers | Miners hold none | Validators hold theirs | Validators hold theirs | **None: nodes are licensed from the owner's wallet** |
 | What it needs | C++ toolchain | Several clients | Rust toolchain, big machines | **Node.js, no dependencies** |
 
 - **Yours.** Keys never leave your device. Every node keeps the full history, so the chain lives on even if every website goes dark.
 - **Cheap.** Fees are small enough for tips, subscriptions and a coffee.
-- **Fast.** One block and it's final. No waiting for confirmations.
+- **Fast.** In a block within seconds; final 12 blocks later, for good.
 - **Readable.** A few files of TypeScript, with every rule covered by tests.
+
+## How DZY is bought and sold
+
+DZY works like gold. There are 12,000,000 DZY, forever: none is ever made or destroyed. The chain gives DZY one price, in
+dollars, set by the reserve behind it: you pay value in, you get the same value in DZY; you sell DZY back, the reserve pays
+you value out, and those DZY wait to be bought again.
+
+- **Pay with** the coins on the chain's list (today USDC, USDT, ETH, BTC and SOL), into vaults on their own chains. The list
+  is upgraded by the chain as coins come and go. Anything else (any token on Solana or an Ethereum-style chain) is
+  converted first, in your own wallet, into a coin on the list.
+- **Coins that can fall** count 1% under their price, and one such coin may be at most 40% of the reserve, so a crash in one
+  coin cannot drain the others.
+- **No personal contracts.** No locks, no loans, nothing that freezes DZY in one person's name. Locks made before
+  block 28,975 were closed into the reserve at that block, their DZY back to their owners.
+
+## How the network runs
+
+Nodes run the chain together in a swarm, with nobody in charge. A node copies, checks, stores and passes on blocks; to
+make blocks it needs a license from its owner's wallet (a stake held for a term). Who makes each block is a raffle by
+stake x time online. No account key is ever on a server: a node holds only its own keys, which own nothing. See
+`docs/validator.md`.
 
 ## Use it
 

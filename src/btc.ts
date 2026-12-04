@@ -261,12 +261,14 @@ export const BTC_NODES: readonly string[] = Object.freeze(['https://mempool.spac
 export const rpcOf = (base: string): Rpc => async (method, params) => {
 	const h = (v: unknown) => (isHex(v, 32) ? v : (() => { throw new Error('bad id'); })());
 	const n = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? v : (() => { throw new Error('bad number'); })());
+	const a = (v: unknown) => btcAddress(v)?.address ?? (() => { throw new Error('bad address'); })();
 	const path = method === 'tip' ? '/blocks/tip/height' : method === 'hashAt' ? `/block-height/${n(params[0])}` : method === 'header' ? `/block/${h(params[0])}/header`
-		: method === 'tx' ? `/tx/${h(params[0])}/hex` : method === 'proof' ? `/tx/${h(params[0])}/merkle-proof` : method === 'txidAt' ? `/block/${h(params[0])}/txid/${n(params[1])}` : (() => { throw new Error('not passed on'); })();
+		: method === 'tx' ? `/tx/${h(params[0])}/hex` : method === 'proof' ? `/tx/${h(params[0])}/merkle-proof` : method === 'txidAt' ? `/block/${h(params[0])}/txid/${n(params[1])}`
+		: method === 'addressTxs' ? `/address/${a(params[0])}/txs` : (() => { throw new Error('not passed on'); })();
 	const r = await fetch(base + path, { signal: AbortSignal.timeout(12_000) });
 	const text = (await r.text()).trim();
 	if (!r.ok) throw new Error(`The node answered ${r.status}${text && text.length < 100 ? ': ' + text : ''}`);
-	if (method === 'proof') return JSON.parse(text);
+	if (method === 'proof' || method === 'addressTxs') return JSON.parse(text);
 	if (method === 'tip') return Number(text);
 	return text.toLowerCase();
 };
@@ -300,6 +302,25 @@ export async function checkBtcPayment(rpc: Rpc, want: { payTo: string; token: st
 	if (!tx || tx.txid !== txid || tx.baseSize === 64 || !paysWithMemo(tx, to.script, want.amount, want.memo)) return null;
 	const block = await buriedBlock(rpc, height, floor);
 	return block && merkleRootOf(txid, siblings, pos) === block.merkle ? txid : null;
+}
+/** What ONE Bitcoin transaction paid `payTo`, in satoshis, and the time of its block (seconds): the same proof as
+    checkBtcPayment (inside a block buried under BTC_CONFIRMATIONS blocks of real work), with no memo asked for. For
+    Dznye Pay's checkout, where the order is told apart by its exact amount. Null when it pays nothing there or is not
+    buried yet. `floor` is for tests only. */
+export async function btcPaidTo(rpc: Rpc, payTo: string, txid: string, floor: bigint = BTC_FLOOR): Promise<{ sats: number; time: number } | null> {
+	const to = btcAddress(payTo);
+	if (!to || !isHex(txid, 32)) return null;
+	const proof = await rpc('proof', [txid]);
+	const height = proof?.block_height, pos = proof?.pos, siblings = proof?.merkle;
+	if (!Number.isSafeInteger(height) || height < 0 || !Array.isArray(siblings) || siblings.length > 32 || !siblings.every((x: unknown) => isHex(x, 32)) || !Number.isSafeInteger(pos) || pos < 0 || pos >= 2 ** siblings.length) return null;
+	const tip = await rpc('tip', []);
+	if (!Number.isSafeInteger(tip) || tip - height + 1 < BTC_CONFIRMATIONS) return null;
+	const tx = parseTx(await rpc('tx', [txid]));
+	if (!tx || tx.txid !== txid || tx.baseSize === 64) return null;
+	const want = hexOf(to.script), sats = tx.outputs.filter((o) => hexOf(o.script) === want).reduce((n, o) => n + o.value, 0);
+	if (!(sats > 0)) return null;
+	const block = await buriedBlock(rpc, height, floor);
+	return block && merkleRootOf(txid, siblings, pos) === block.merkle ? { sats, time: block.time } : null;
 }
 /** Is this node fit for a validator to ask? A buried block's headers check out, and a transaction from it (its first)
     comes back whole with a proof that leads to that block's merkle root. Returns the tip and its age in seconds. */

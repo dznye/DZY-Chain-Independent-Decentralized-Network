@@ -118,6 +118,25 @@ export async function tokenTransferMessage(from: string, to: string, amount: num
 		...(memo ? [memoIx(memo)] : [])
 	], blockhash);
 }
+/** One payment split between receivers in ONE transaction, all or nothing (Dznye Pay: the business and the 0.9% fee):
+    SOL when `mint` is '', else that token (each receiver's token account made first if missing), with one memo.
+    `pays` is [address, amount in the smallest unit][], 1 to 4 of them. */
+export async function splitTransferMessage(from: string, pays: [string, number][], blockhash: string, memo = '', mint = '', decimals = 9): Promise<Uint8Array> {
+	if (!Array.isArray(pays) || pays.length < 1 || pays.length > 4) throw new Error('1 to 4 receivers');
+	for (const [to, n] of pays) { if (to === from) throw new Error('That is this account'); amountOk(n); }
+	const ixs: Instruction[] = [];
+	if (!mint) for (const [to, n] of pays) ixs.push({ program: SYSTEM_PROGRAM, keys: [{ key: from, signer: true, writable: true }, { key: to, writable: true }], data: [2, 0, 0, 0, ...u64(n)] });
+	else {
+		const src = await associatedTokenAccount(from, mint);
+		for (const [to, n] of pays) {
+			const dst = await associatedTokenAccount(to, mint);
+			ixs.push({ program: ATA_PROGRAM, keys: [{ key: from, signer: true, writable: true }, { key: dst, writable: true }, { key: to }, { key: mint }, { key: SYSTEM_PROGRAM }, { key: TOKEN_PROGRAM }], data: [1] });
+			ixs.push({ program: TOKEN_PROGRAM, keys: [{ key: src, writable: true }, { key: mint }, { key: dst, writable: true }, { key: from, signer: true }], data: [12, ...u64(n), decimals] });
+		}
+	}
+	if (memo) ixs.push(memoIx(memo));
+	return buildMessage(from, ixs, blockhash);
+}
 /** A creator lets one address (the fee account, which collects the creators' fee) take up to `amount` of a token from their
     token account: SPL ApproveChecked, after making that account if it is missing (the owner pays its small rent). The
     owner can see it in any Solana wallet and take it back any time (revokeMessage). */

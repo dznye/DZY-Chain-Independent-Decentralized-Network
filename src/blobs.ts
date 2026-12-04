@@ -77,6 +77,24 @@ const LOOK_TYPES = ['image/webp', 'image/avif', 'image/jpeg', 'image/png', 'imag
 /** does a picture begin the way its kind begins? (a look is shown straight from the chain) */
 const looksLike = (t: string, b: Uint8Array): boolean => { const s = (i: number, x: string) => [...x].every((c, j) => b[i + j] === c.charCodeAt(0)); return t === 'image/webp' ? s(0, 'RIFF') && s(8, 'WEBP') : t === 'image/avif' ? s(4, 'ftypavif') : t === 'image/jpeg' ? b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff : t === 'image/png' ? b[0] === 0x89 && s(1, 'PNG') : s(0, 'GIF8'); };
 export const lookUsd = (bytes: number) => Math.max(1_000, bytes * BLOB.lookUsd);
+
+/* THE NFT UPGRADE (25 Nov 2026), from a set block on (nftUpOn): a file may be kept by the MONTH ("months": 1 to 1,200, at the
+   same rate; "years" still work), a look may be up to 32 KB at $0.001 for each 4 KB, paid once, a file is paid for in whole 4 KB blocks (so a picture an NFT shows for ever
+   can look good on today's screens), and making an NFT costs $0.01 in DZY instead of 1 DZY (the room it takes is paid by its
+   file; the fee only stops spam, and in dollars it never grows with DZY's price). Before that block nothing changes. */
+export const NFT_UP = Object.freeze({ lookMax: 32_768, block: 4_096, lookBlockUsd: 1_000, nftUsd: 10_000, maxMonths: 1_200 }); // a look: $0.001 each 4 KB, once
+const NFT_UP_FROM: Record<string, number> = { 'dznye-mainnet': 13982 }; // live height 13977 when set, 25 Nov 2026
+const TEST_NFT_UP = new Map<string, number>();
+/** TEST ONLY: the block a test chain takes the NFT upgrade from (null: back to the rule) */
+export function testNftUpFrom(chain: string, height: number | null) { if (height === null) TEST_NFT_UP.delete(chain); else TEST_NFT_UP.set(chain, height); }
+export const nftUpOn = (s: { chain: string }, height: number) => height >= (TEST_NFT_UP.get(s.chain) ?? (Object.hasOwn(NFT_UP_FROM, s.chain) ? NFT_UP_FROM[s.chain] : Infinity));
+/** the most a look may be, and what one of `bytes` costs (µ$, once) */
+export const lookMaxAt = (on: boolean) => (on ? NFT_UP.lookMax : BLOB.lookMax);
+export const lookUsdAt = (bytes: number, on: boolean) => (on ? Math.max(1, Math.ceil(bytes / NFT_UP.block)) * NFT_UP.lookBlockUsd : lookUsd(bytes));
+/** from the NFT upgrade a file is paid for in whole 4 KB blocks */
+export const blocksOf = (bytes: number) => Math.max(1, Math.ceil(bytes / NFT_UP.block)) * NFT_UP.block;
+/** what keeping `bytes` for `months` costs (µ$): the year's price, by the month */
+export const usdForMonths = (kind: 'in' | 'out', bytes: number, months: number) => Math.ceil((usdFor(kind, bytes, 1) * months) / 12);
 export interface Look { t: string; b: string }
 export interface Blob { by: string; kind: 'in' | 'out'; size: number; type: string; at: number; until: number; bond: number; asleep?: 1; hashes: string[]; heights?: number[]; fund?: number; holders?: Record<string, number>; nfts?: string[]; many?: number; next?: string; name?: string } // many: shown by more NFTs than are listed: its owner cannot close it any more (it may still sleep)
 export interface Nft { by: string; blob: string; desc: string; cover?: string; col?: string; traits?: [string, string][]; royalty?: number }
@@ -160,6 +178,15 @@ export function proofOf(id: string, p: number, piece: Uint8Array, seed: string, 
 /** what keeping `bytes` costs, in µ$ */
 export const usdFor = (kind: 'in' | 'out', bytes: number, years = 1) => years * (kind === 'in' ? Math.max(BLOB.inMin, Math.ceil((bytes * BLOB.inUsd) / 1_000_000)) : Math.max(BLOB.outMin, Math.ceil((bytes * BLOB.outUsd) / 1_000_000)));
 const yearsOf = (v: unknown): number => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= BLOB.maxYears ? v : fail(`years: 1 to ${BLOB.maxYears}`));
+/** how long a file is kept and what that costs: "years", or from the NFT upgrade "months" (one of the two) */
+const termOf = (s: { chain: string }, d: Record<string, unknown>, height: number): { ms: number; usd: (kind: 'in' | 'out', bytes: number) => number } => {
+	const up = nftUpOn(s, height), room = (b: number) => (up ? blocksOf(b) : b); // whole 4 KB blocks from the upgrade on
+	if (d.months === undefined) { const y = yearsOf(d.years); return { ms: y * BLOB.yearMs, usd: (k, b) => usdFor(k, room(b), y) }; }
+	if (!up) fail('"months" is not expected here');
+	if (d.years !== undefined) fail('years or months, not both');
+	const m = typeof d.months === 'number' && Number.isSafeInteger(d.months) && d.months >= 1 && d.months <= NFT_UP.maxMonths ? d.months : fail(`months: 1 to ${NFT_UP.maxMonths}`);
+	return { ms: (m * BLOB.yearMs) / 12, usd: (k, b) => usdForMonths(k, room(b), m) };
+};
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const daysLeft = (x: Blob, time: number) => Math.max(0, Math.ceil((x.until - time) / DAY_MS));
 /** does the chain still keep this file's bytes? */
@@ -203,11 +230,11 @@ const inUse = (s: S, b: Blob) => !!b.many || (b.nfts ?? []).some((a) => own(s.as
 export const BLOB_HANDLERS: Record<string, BH> = {
 	/** say which small file will be written in the blocks */
 	'blob.in'(s, from, d, _id, time, _c, bank) {
-		need(s); only(d, 'size', 'type', 'hashes', 'name', 'years');
-		const f = facts(d, 'in'), id = blobId('in', f.size, f.type, f.hashes), years = yearsOf(d.years), cost = bank.dzyFor(usdFor('in', f.size, years));
+		need(s); only(d, 'size', 'type', 'hashes', 'name', 'years', 'months');
+		const f = facts(d, 'in'), id = blobId('in', f.size, f.type, f.hashes), term = termOf(s, d, _c.height), cost = bank.dzyFor(term.usd('in', f.size));
 		if (s.blobs && own(s.blobs, id)) fail('that file is already on the chain');
 		if (bank.balance(from, 'DZY') < cost + BLOB.bond) fail(`keeping this file costs ${cost / 1e8} DZY, and ${BLOB.bond / 1e8} DZY are held with it`);
-		return () => { bank.sub(from, 'DZY', cost + BLOB.bond); bank.toFees(cost); (s.blobs ??= {})[id] = { by: from, kind: 'in', at: time, until: time + years * BLOB.yearMs, bond: BLOB.bond, heights: [], ...f }; };
+		return () => { bank.sub(from, 'DZY', cost + BLOB.bond); bank.toFees(cost); (s.blobs ??= {})[id] = { by: from, kind: 'in', at: time, until: time + term.ms, bond: BLOB.bond, heights: [], ...f }; };
 	},
 	/** its next part, in order: the bytes come beside the transaction (anyone may hand them over: they are the ones the file names) */
 	'blob.part'(s, _from, d, _id, _time, ctx) {
@@ -226,21 +253,21 @@ export const BLOB_HANDLERS: Record<string, BH> = {
 	},
 	/** a file in pieces: only its fingerprints are written; its fund pays whoever keeps the pieces */
 	'blob.out'(s, from, d, _id, time, _c, bank) {
-		need(s); only(d, 'size', 'type', 'hashes', 'name', 'years');
-		const f = facts(d, 'out'), id = blobId('out', f.size, f.type, f.hashes), years = yearsOf(d.years);
+		need(s); only(d, 'size', 'type', 'hashes', 'name', 'years', 'months');
+		const f = facts(d, 'out'), id = blobId('out', f.size, f.type, f.hashes), term = termOf(s, d, _c.height);
 		if (s.blobs && own(s.blobs, id)) fail('that file is already on the chain');
-		const cost = bank.dzyFor(usdFor('out', f.size, years)), fee = Math.ceil((cost * BLOB.feeBp) / 10_000);
+		const cost = bank.dzyFor(term.usd('out', f.size)), fee = Math.ceil((cost * BLOB.feeBp) / 10_000);
 		if (bank.balance(from, 'DZY') < cost + BLOB.bond) fail(`keeping this file costs ${cost / 1e8} DZY, and ${BLOB.bond / 1e8} DZY are held with it`);
-		return () => { bank.sub(from, 'DZY', cost + BLOB.bond); bank.toFees(fee); (s.blobs ??= {})[id] = { by: from, kind: 'out', at: time, until: time + years * BLOB.yearMs, bond: BLOB.bond, fund: cost - fee, holders: {}, ...f }; };
+		return () => { bank.sub(from, 'DZY', cost + BLOB.bond); bank.toFees(fee); (s.blobs ??= {})[id] = { by: from, kind: 'out', at: time, until: time + term.ms, bond: BLOB.bond, fund: cost - fee, holders: {}, ...f }; };
 	},
 	/** more years, from anyone */
 	'blob.renew'(s, from, d, _id, time, _c, bank) {
-		need(s); only(d, 'id', 'years');
-		const [, x] = blobOf(s, d.id), years = yearsOf(d.years);
+		need(s); only(d, 'id', 'years', 'months');
+		const [, x] = blobOf(s, d.id), term = termOf(s, d, _c.height);
 		if (x.asleep) fail('that file is asleep: wake it (blob.wake)');
-		const until = Math.max(x.until, time) + years * BLOB.yearMs;
+		const until = Math.max(x.until, time) + term.ms;
 		if (until > time + (BLOB.maxYears + 1) * BLOB.yearMs) fail(`at most ${BLOB.maxYears} years ahead`);
-		const cost = bank.dzyFor(usdFor(x.kind, x.size, years)), fee = x.kind === 'in' ? cost : Math.ceil((cost * BLOB.feeBp) / 10_000);
+		const cost = bank.dzyFor(term.usd(x.kind, x.size)), fee = x.kind === 'in' ? cost : Math.ceil((cost * BLOB.feeBp) / 10_000);
 		if (bank.balance(from, 'DZY') < cost) fail(`that costs ${cost / 1e8} DZY`);
 		return () => { bank.sub(from, 'DZY', cost); bank.toFees(fee); if (x.kind === 'out') x.fund! += cost - fee; x.until = until; };
 	},
@@ -254,13 +281,13 @@ export const BLOB_HANDLERS: Record<string, BH> = {
 	},
 	/** wake a sleeping file, exactly as it was: its fingerprints again (they must give its id), and its time paid */
 	'blob.wake'(s, from, d, _id, time, _c, bank) {
-		need(s); only(d, 'id', 'hashes', 'years');
-		const [id, x] = blobOf(s, d.id), years = yearsOf(d.years);
+		need(s); only(d, 'id', 'hashes', 'years', 'months');
+		const [id, x] = blobOf(s, d.id), term = termOf(s, d, _c.height);
 		if (!x.asleep) fail('it is not asleep');
 		if (!Array.isArray(d.hashes) || d.hashes.length > 64 || !d.hashes.every(isHash) || blobId(x.kind, x.size, x.type, d.hashes as string[]) !== id) fail('those are not its fingerprints');
-		const cost = bank.dzyFor(usdFor(x.kind, x.size, years)), fee = x.kind === 'in' ? cost : Math.ceil((cost * BLOB.feeBp) / 10_000);
+		const cost = bank.dzyFor(term.usd(x.kind, x.size)), fee = x.kind === 'in' ? cost : Math.ceil((cost * BLOB.feeBp) / 10_000);
 		if (bank.balance(from, 'DZY') < cost + BLOB.bond) fail(`that costs ${(cost + BLOB.bond) / 1e8} DZY`);
-		return () => { bank.sub(from, 'DZY', cost + BLOB.bond); bank.toFees(fee); delete x.asleep; x.bond = BLOB.bond; x.hashes = d.hashes as string[]; x.until = time + years * BLOB.yearMs; if (x.kind === 'in') x.heights = []; else { x.fund = cost - fee; x.holders = {}; } };
+		return () => { bank.sub(from, 'DZY', cost + BLOB.bond); bank.toFees(fee); delete x.asleep; x.bond = BLOB.bond; x.hashes = d.hashes as string[]; x.until = time + term.ms; if (x.kind === 'in') x.heights = []; else { x.fund = cost - fee; x.holders = {}; } };
 	},
 	/** anyone may add to a file's fund */
 	'blob.fund'(s, from, d, _id, _t, _c, bank) {
@@ -295,9 +322,10 @@ export const BLOB_HANDLERS: Record<string, BH> = {
 		need(s); only(d, 'id', 't', 'b');
 		const [id, x] = blobOf(s, d.id); if (x.by !== from) fail('only its owner'); if (s.looks && own(s.looks, id)) fail('it has one already');
 		const t = typeof d.t === 'string' && LOOK_TYPES.includes(d.t) ? d.t : fail('t: a WebP, AVIF, JPEG, PNG or GIF picture');
-		if (typeof d.b !== 'string' || d.b.length > Math.ceil(BLOB.lookMax / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(d.b)) fail(`b: the picture, in base64, at most ${BLOB.lookMax} bytes`);
-		const bytes = unb64(d.b as string); if (bytes.length < 20 || bytes.length > BLOB.lookMax || b64(bytes) !== d.b || !looksLike(t, bytes)) fail('that is not such a picture');
-		const cost = bank.dzyFor(lookUsd(bytes.length)) * bank.keptTimes(); if (bank.balance(from, 'DZY') < cost) fail(`it costs ${cost / 1e8} DZY, once`);
+		const up = nftUpOn(s, _c.height), most = lookMaxAt(up);
+		if (typeof d.b !== 'string' || d.b.length > Math.ceil(most / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(d.b)) fail(`b: the picture, in base64, at most ${most} bytes`);
+		const bytes = unb64(d.b as string); if (bytes.length < 20 || bytes.length > most || b64(bytes) !== d.b || !looksLike(t, bytes)) fail('that is not such a picture');
+		const cost = bank.dzyFor(lookUsdAt(bytes.length, up)) * bank.keptTimes(); if (bank.balance(from, 'DZY') < cost) fail(`it costs ${cost / 1e8} DZY, once`);
 		return () => { bank.sub(from, 'DZY', cost); bank.toFees(cost); bank.keptAdd((d.b as string).length); (s.looks ??= {})[id] = { t, b: d.b as string }; };
 	},
 	/** a newer version: the old one stays, and points to it */
@@ -319,6 +347,7 @@ export const BLOB_HANDLERS: Record<string, BH> = {
 	},
 	/** an NFT that shows a file you own: `copies` of it, each with `inside` DZY in it (0 for none), which burning a copy gives back */
 	'nft.make'(s, from, d, txid, _t, _c, bank) {
+		const fee = nftUpOn(s, _c.height) ? bank.dzyFor(NFT_UP.nftUsd) : bank.assetFee; // $0.01 in DZY from the NFT upgrade on, 1 DZY before
 		need(s); only(d, 'blob', 'symbol', 'name', 'desc', 'copies', 'inside', 'cover', 'col', 'traits', 'royalty');
 		const col = d.col === undefined ? undefined : colOf(s, d.col, from), traits = traitsOf(d.traits), royalty = d.royalty === undefined ? col ? s.cols![col].royalty : 0 : royaltyOf(d.royalty);
 		const [bid, x] = blobOf(s, d.blob);
@@ -331,11 +360,11 @@ export const BLOB_HANDLERS: Record<string, BH> = {
 		const copies = typeof d.copies === 'number' && Number.isSafeInteger(d.copies) && d.copies >= 1 && d.copies <= BLOB.maxCopies ? d.copies : fail(`copies: 1 to ${BLOB.maxCopies}`);
 		const inside = d.inside === undefined ? 0 : typeof d.inside === 'number' && Number.isSafeInteger(d.inside) && d.inside >= 0 && d.inside <= BLOB.maxInside ? d.inside : fail('inside: DZY (in shards) in every copy');
 		const cover = d.cover === undefined ? undefined : blobOf(s, d.cover)[0], put = inside * copies;
-		if (!Number.isSafeInteger(put) || bank.balance(from, 'DZY') < put + bank.assetFee) fail(`it takes ${(put + bank.assetFee) / 1e8} DZY`);
+		if (!Number.isSafeInteger(put) || bank.balance(from, 'DZY') < put + fee) fail(`it takes ${(put + fee) / 1e8} DZY`);
 		const key = 'n' + txid.slice(0, 16);
 		if (own(s.assets, key)) fail('that NFT already exists');
 		return () => {
-			bank.sub(from, 'DZY', put + bank.assetFee); bank.toSun(bank.assetFee);
+			bank.sub(from, 'DZY', put + fee); bank.toSun(fee);
 			s.assets[key] = { symbol, name, issuer: from, supply: copies, minted: copies, mintable: false, decimals: 0, content: bid, nft: { by: from, blob: bid, desc, ...(cover ? { cover } : {}), ...(col ? { col } : {}), ...(traits ? { traits } : {}), ...(royalty ? { royalty } : {}) }, backed: { per: inside, reserve: put } };
 			if (col) s.cols![col].items += 1;
 			bank.add(from, key, copies); (x.nfts ??= []).push(key);

@@ -26,6 +26,7 @@
 
    Whole numbers only. Nobody holds a key to any of this. */
 import { sha256 as sha256Sync } from './btc.ts';
+import { seedFor } from './tickets.ts';
 import { emptyOf, keysOf, peek } from './layer.ts';
 import { evmRoom, FUTURE, fullness, workAdd } from './work.ts';
 export { evmRoom, FUTURE, fullness, workAdd };
@@ -94,7 +95,7 @@ export interface HeartState {
 }
 
 /* ---------- when ---------- */
-const HEART_FROM: Record<string, number> = { 'dznye-mainnet': 8_760 }; // set on 22 Nov 2026 (live height 8,709): every node runs this code before it
+const HEART_FROM: Record<string, number> = { 'dznye-mainnet': 8_760, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // set on 22 Nov 2026 (live height 8,709): every node runs this code before it
 /** The starting validators of a chain (its genesis). Fixed here, not "whoever makes blocks when the upgrade starts": otherwise
     someone could join just before and be an anchor. A chain not listed: its validators at that moment (test chains). */
 const ANCHORS: Record<string, readonly string[]> = { 'dznye-mainnet': ['6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4'] };
@@ -102,7 +103,7 @@ const TEST_HEART = new Map<string, number>(), TEST_ANCHORS = new Map<string, str
 /** TEST ONLY: the first block a test chain makes by these rules (null: back to the rule) */
 export function testHeartFrom(chain: string, height: number | null, anchors?: string[]) { if (height === null) TEST_HEART.delete(chain); else TEST_HEART.set(chain, height); if (anchors) TEST_ANCHORS.set(chain, anchors); }
 export const heartFrom = (chain: string) => TEST_HEART.get(chain) ?? (own(HEART_FROM, chain) ? HEART_FROM[chain] : Infinity);
-const TIME_FROM: Record<string, number> = { 'dznye-mainnet': 8_820 }; // the owner's rules, as early as possible (22 Nov 2026, live height 8,773): every node runs this code before it
+const TIME_FROM: Record<string, number> = { 'dznye-mainnet': 8_820, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // the owner's rules, as early as possible (22 Nov 2026, live height 8,773): every node runs this code before it
 const TEST_TIME = new Map<string, number>();
 /** TEST ONLY: the first block a test chain makes by the time rules */
 export function testTimeFrom(chain: string, height: number | null) { if (height === null) TEST_TIME.delete(chain); else TEST_TIME.set(chain, height); }
@@ -112,7 +113,7 @@ export const timeFrom = (chain: string) => TEST_TIME.get(chain) ?? (own(TIME_FRO
     once, whatever its size (23 Nov 2026). The wait for anyone to object (`wait`, x.doubt, x.drop) is there but
     off: a chain may set how much counts at once in a day (`waitOver`), and only past that does a payment wait. */
 export const PROOF = Object.freeze({ sure: 50_000_000_000, wait: 30 * 60_000, hold: 6 * 3_600_000, guardian: 86_400, depth: 6, dust: 1_000, liarBp: 1_000, liarOut: 30 * 86_400_000 });
-const PROOF_FROM: Record<string, number> = { 'dznye-mainnet': 8_985 }; // set on 23 Nov 2026 (live height 8,938): every node runs this code before it
+const PROOF_FROM: Record<string, number> = { 'dznye-mainnet': 8_985, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // set on 23 Nov 2026 (live height 8,938): every node runs this code before it
 const TEST_PROOF = new Map<string, number>();
 /** TEST ONLY: the first block a test chain makes by the proof rules */
 export function testProofFrom(chain: string, height: number | null) { if (height === null) TEST_PROOF.delete(chain); else TEST_PROOF.set(chain, height); }
@@ -128,7 +129,7 @@ export const instantLeft = (s: State) => waitOver(s.chain) - (s.heart!.inst && s
 export function instantUse(s: State, usd: number) { if (waitOver(s.chain) !== Infinity) s.heart!.inst = [s.heart!.day[0], waitOver(s.chain) - instantLeft(s) + usd]; }
 /** THE LAST RULES (from block futureFrom): the mathematics new things need, priced by the time it takes; a block full of work raises the
     fee as a block full of bytes does; and a key no quantum computer breaks. After these nothing new needs the node changed. */
-const FUTURE_FROM: Record<string, number> = { 'dznye-mainnet': 9721 }; // as soon as possible (23 Nov 2026, live height 9707): every node runs this code before it
+const FUTURE_FROM: Record<string, number> = { 'dznye-mainnet': 9721, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // as soon as possible (23 Nov 2026, live height 9707): every node runs this code before it
 const TEST_FUTURE = new Map<string, number>();
 /** TEST ONLY: the first block a test chain makes by the last rules */
 export function testFutureFrom(chain: string, height: number | null) { if (height === null) TEST_FUTURE.delete(chain); else TEST_FUTURE.set(chain, height); }
@@ -280,6 +281,14 @@ export function stakeTime(s: State, a: string): bigint {
 }
 export const isProven = (s: State, a: string) => (s.heart?.sec ? ownHours(s, a) >= TIME.proven && weightOf(s, a) >= TIME.stake : ownHours(s, a) >= HEART.provenHours * HOUR && weightOf(s, a) >= HEART.provenStake);
 
+/** What seeds the crew's draw for period `epoch`. Under the raffle chain's rules (nodes started by contract, s.regs): the chain's
+    own random value from two periods before (tickets.ts), and nothing from any other chain; until the first reveal, the last
+    block. Before those rules: the newest Bitcoin block the chain holds, else its last block. */
+export function crewSource(s: State, epoch: number): string {
+	if (s.rnd) return seedFor(s.rnd, epoch);
+	if (s.regs) return s.last;
+	return s.sun?.btc?.hash ?? s.last;
+}
 /* ---------- the raffle ---------- */
 const hash = (text: string) => { const b = sha256Sync(new TextEncoder().encode(text)); let h = ''; for (const x of b) h += x.toString(16).padStart(2, '0'); return h; };
 const pick = (seed: string, total: bigint) => B('0x' + hash(seed)) % total;
@@ -319,7 +328,7 @@ export function drawHeartCrew(s: State, time: number, epoch: number): { validato
 	const cands = [...new Set(open ? online : [...online, ...anchors])].sort(); // until then the anchors are always in: nobody takes over because a check-in was late
 	if (!cands.length) return null;
 	if (open) h.open = true; else delete h.open;
-	const { trusted, fresh } = limited(s, cands, open), seed = hash(`dznye-crew:${s.sun?.btc?.hash ?? s.last}:${epoch}`);
+	const { trusted, fresh } = limited(s, cands, open), seed = hash(`dznye-crew:${crewSource(s, epoch)}:${epoch}`);
 	const powers: Record<string, number> = {}, all = [...trusted, ...fresh];
 	if (all.length <= LEDGER.crewMin) for (const [a, p] of all) powers[a] = N(p);
 	else {
@@ -362,6 +371,22 @@ export function turnFor(validators: readonly string[], power: Record<string, num
 	let x = pick(`dznye-turn:${seed}:${height}:${round}`, W);
 	for (const v of validators) { x -= B(power[v] ?? 0); if (x < 0n) return v; }
 	return validators[validators.length - 1];
+}
+/** Whose turn, without repeats (from TURNS_FROM, ledger.ts): round 0 is drawn exactly as turnFor; each later round draws by
+    power from the members not drawn yet, so with n members every one of them has a turn within the first n rounds, however
+    small its power. (Drawn with repeats, a node with a small stake beside a large one is almost never a backup, so it
+    could not carry on when the large one stops.) Past n rounds the order starts over. */
+export function turnWithout(validators: readonly string[], power: Record<string, number>, seed: string, height: number, round: number): string {
+	const left = validators.slice(), r = validators.length ? round % validators.length : 0;
+	for (let i = 0; ; i++) {
+		let W = 0n;
+		for (const v of left) W += B(power[v] ?? 0);
+		let who = left[left.length - 1];
+		if (W <= 0n) who = left[(height + i) % left.length];
+		else { let x = pick(`dznye-turn:${seed}:${height}:${i}`, W); for (const v of left) { x -= B(power[v] ?? 0); if (x < 0n) { who = v; break; } } }
+		if (i === r) return who;
+		left.splice(left.indexOf(who), 1);
+	}
 }
 /** a validator missed its turn: a day of its hours, at most half of them (one slow moment does not put a newcomer out) */
 export function missed(s: State, a: string) {

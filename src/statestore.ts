@@ -25,6 +25,9 @@ export function stateTables(q: Sql) {
 const getMeta = (q: Sql, k: string) => { const r = q('SELECT v FROM rows_meta WHERE k = ?', k)[0]; return r ? String(r.v) : null; };
 const setMeta = (q: Sql, k: string, v: string) => { q('INSERT OR REPLACE INTO rows_meta (k, v) VALUES (?, ?)', k, v); };
 
+/** written only when it differs: reading a row costs far less than writing it */
+const setNew = (q: Sql, k: string, v: string) => { if (getMeta(q, k) !== v) setMeta(q, k, v); };
+
 /** the state without its keyed collections, as text */
 function restText(s: Obj): string {
 	const top: Obj = { ...s };
@@ -39,8 +42,10 @@ function restText(s: Obj): string {
 }
 
 /** Save the state after a block (call inside the host's transaction with the block). `root`: the block's stateRoot.
-    `putRest(text)` stores the rest of the state (the host may split a big value). */
-export function saveState(q: Sql, s: State, root: string, putRest: (text: string) => void) {
+    `putRest(text)` stores the rest of the state (the host may split a big value). `keepTree: false`: the fingerprint
+    tree is not saved (more than half of all rows written, and only there to make a restart quicker): after a restart
+    the node computes it from nothing. For a host that pays for every row written. */
+export function saveState(q: Sql, s: State, root: string, putRest: (text: string) => void, { keepTree = true } = {}) {
 	const st = s as unknown as Obj, delta = takeDelta(st);
 	const full = !delta || getMeta(q, 'height') !== String(s.height - 1);
 	let seq = Number(getMeta(q, 'seq') ?? 0);
@@ -66,18 +71,18 @@ export function saveState(q: Sql, s: State, root: string, putRest: (text: string
 	}
 	putRest(restText(st));
 	setMeta(q, 'seq', String(seq)); setMeta(q, 'height', String(s.height));
-	setMeta(q, 'present', JSON.stringify(COLLECTIONS.filter(([, p]) => at(st, p) !== undefined).map(([n]) => n))); // empty ones too
+	setNew(q, 'present', JSON.stringify(COLLECTIONS.filter(([, p]) => at(st, p) !== undefined).map(([n]) => n))); // empty ones too
 	// the fingerprint tree, when the node's cache is this state's; else none is kept, and a restart computes it.
 	// Changes alone are enough only over a complete saved tree (a collection rewritten whole: its leaves are all among the changes).
 	const tree = treeForStore(s, root);
-	if (!tree || (!tree.all && (full || getMeta(q, 'tree') !== '1'))) { setMeta(q, 'tree', '0'); return; }
+	if (!keepTree || !tree || (!tree.all && (full || getMeta(q, 'tree') !== '1'))) { setNew(q, 'tree', '0'); return; } // (asked all the same: the cache's list of changes starts afresh)
 	if (tree.all) { q('DELETE FROM tree'); q('UPDATE entries SET h = NULL, b = NULL'); }
 	for (const [id, l] of tree.leaves) {
 		const sep = id.indexOf('\0');
 		q('UPDATE entries SET h = ?, b = ? WHERE c = ? AND k = ?', l ? l.hash : null, l ? l.bucket : null, id.slice(0, sep), id.slice(sep + 1));
 	}
 	for (const [p, h] of tree.nodes) { if (h) q('INSERT OR REPLACE INTO tree (p, h) VALUES (?, ?)', p, h); else q('DELETE FROM tree WHERE p = ?', p); }
-	setMeta(q, 'tree', '1');
+	setNew(q, 'tree', '1');
 }
 
 /** The state as saved, or null if nothing was saved this way. `getRest()` returns what putRest stored. */

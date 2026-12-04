@@ -2,8 +2,10 @@ import { canon, merkleRoot, sha256, sign, verify } from './crypto.ts';
 import { commit, fork, plain, seal, unseal } from './layer.ts';
 import { decodeTogether, EVM_RULES, keepReceipts } from './evmledger.ts';
 import { BLOB } from './blobs.ts';
-import { HEART, maxTx, roomOf, turnFor } from './heart.ts';
-import { applyTx, endBlock, gasLimitOf, powers, RULES, stateRoot, sunBlock, txMessage, voteMessage, type State, type Tx } from './ledger.ts';
+import { HEART, maxTx, roomOf, turnFor, turnWithout } from './heart.ts';
+import { applyTx, blockHeaderMessage, turnsWithout, endBlock, gasLimitOf, powers, raffleOn, regLive, regOf, RULES, stateRoot, sunBlock, sunCatchUp, ticketFits, ticketUsed, txMessage, voteMessage, type State, type Ticket, type Tx } from './ledger.ts';
+import { wotsRoot } from './wots.ts';
+import { setUp, ticketMessage, type TicketBook } from './tickets.ts';
 export { voteMessage };
 
 /* Blocks: a batch of transactions, chained to the block before it by hash.
@@ -23,6 +25,8 @@ export interface Block {
 	txRoot: string;
 	stateRoot: string; // fingerprint of everything after these transactions
 	commit: Commit; // the validators' signatures that make it final
+	/** under the raffle chain's rules: the maker node's ticket (its next root and reveal are in the header; ledger.ts Ticket) */
+	ticket?: Ticket;
 }
 /** a block that has been put together but not yet agreed on */
 export type Proposed = Omit<Block, 'commit'>;
@@ -46,13 +50,18 @@ export function fewestSigners(state: State) {
 }
 
 const headerMessage = (chain: string, b: Proposed) =>
-	'dzy-block:' + canon({ chain, height: b.height, prev: b.prev, time: b.time, txRoot: b.txRoot, stateRoot: b.stateRoot, proposer: b.proposer, round: b.round || undefined });
+	blockHeaderMessage(chain, b as Block); // (ledger.ts: the rules check a proof of a double block against the same text)
+/** the header message a block's ticket signs (exported for nodes that sign with their book) */
+export const headerOf = headerMessage;
 export const blockHash = (chain: string, b: Proposed) => sha256(headerMessage(chain, b));
 export const signVote = (chain: string, type: VoteType, height: number, round: number, block: string | null, by: Signer) =>
 	sign(by.secret, voteMessage(chain, type, height, round, block));
 // a fee payer's signature is part of the block too (added only when there is one, so older blocks keep their roots)
 // a fee payer's and co-signers' signatures are part of the block too (added only when present, so older blocks keep their roots)
 const txRootOf = (txs: Tx[]) => merkleRoot(txs.map((t) => txMessage(t) + ':' + t.sig + (t.payerSig === undefined ? '' : ':' + t.payerSig) + (t.cosigs === undefined ? '' : ':' + canon(t.cosigs))));
+
+/** are a block's transactions the ones its header (and so its hash) names? */
+export const txsMatch = async (b: Proposed) => Array.isArray(b.txs) && (await txRootOf(b.txs)) === b.txRoot;
 
 /** whose turn it is to put block `height` together in `round`: validators take turns in their agreed order */
 export const proposerFor = (state: State, height: number, round: number) => turns(state, height)(round);
@@ -61,11 +70,17 @@ export function turns(state: State, height: number): (round: number) => string {
 	const vs = state.validators;
 	if (!state.heart) return (round) => vs[(height + round) % vs.length];
 	const power = { ...powers(state) }, seed = state.crew?.seed ?? '', list = vs.slice();
-	return (round) => turnFor(list, power, seed, height, round);
+	const turn = turnsWithout(state.chain, height) ? turnWithout : turnFor;
+	return (round) => turn(list, power, seed, height, round);
 }
 
 /** Put the next block together, in agreement round `round`. Every transaction must be valid, in order. The given state is not changed. */
-export async function makeBlock(state: State, txs: Tx[], time: number, proposer: string, round = 0, skip = false): Promise<{ block: Proposed; state: State }> {
+export async function makeBlock(state: State, txs: Tx[], time: number, proposer: string, round = 0, skip = false, ticket?: { next: string; reveal: string }): Promise<{ block: Proposed; state: State }> {
+	// a ticket is needed when the maker runs a node started by contract; until anyone has, the old validators carry on without
+	// (the crew is drawn only from started nodes once there are any, so from then on every maker has one)
+	const raffle = raffleOn(state, state.height + 1) && regLive(state, proposer);
+	if (raffle && round > 0 && time < state.time + round * RULES.rankWaitMs) throw new Error(`a backup maker (rank ${round}) must wait its turn`);
+	if (raffle) { const why = ticketFits(state, proposer, ticket ? { ...ticket } : undefined); if (why) throw new Error(why); } else if (ticket) throw new Error('blocks carry tickets from the raffle chain\'s block on');
 	if (txs.length > maxTx(state)) throw new Error('too many transactions for one block');
 	if (state.heart && (fits(txs, txs.length, roomOf(state)) < txs.length || !cargoFits(txs, roomOf(state).bytes))) throw new Error('too big for one block');
 	if (!Number.isSafeInteger(time) || time < state.time) throw new Error('block time cannot go backwards');
@@ -76,11 +91,13 @@ export async function makeBlock(state: State, txs: Tx[], time: number, proposer:
 	if (!s.started) s.started = time; // block 1 starts the clock for the pools
 	if (state.heart && sidesMissing(txs)) { if (!skip) throw new Error('a file\'s bytes are missing'); txs = txs.filter((t) => t.type !== 'blob.part' || t.side !== undefined); }
 	await together(txs);
+	await sunCatchUp(s, time); // minutes slept through pass before anything in this block
 	if (skip) { const ok: Tx[] = []; for (const tx of txs) { try { await applyTx(s, tx, time, proposer); ok.push(tx); } catch { /* it waits for a block that fits it */ } } txs = ok; } // a refused one leaves no trace
 	else for (const tx of txs) await applyTx(s, tx, time, proposer);
 	endBlock(s, state.height + 1, round, proposer, time);
 	await sunBlock(s, time, txs.length, proposer, bytesOf(txs)); // a chain with the Sun: the fee formula, the proposer's turn, and a chain minute when the clock reaches one
-	const block: Proposed = { height: state.height + 1, prev: state.last, time, proposer, ...(round ? { round } : {}), txs, txRoot: await txRootOf(txs), stateRoot: await stateRoot(s) };
+	if (raffle) ticketUsed(s, proposer, ticket!, time); // the maker's book and random chain move on; the reveal joins the chain's random value
+	const block: Proposed = { height: state.height + 1, prev: state.last, time, proposer, ...(round ? { round } : {}), txs, txRoot: await txRootOf(txs), stateRoot: await stateRoot(s), ...(raffle ? { ticket: { next: ticket!.next, reveal: ticket!.reveal } as Ticket } : {}) };
 	s.height = block.height; s.time = time; s.last = await blockHash(state.chain, block);
 	keepReceipts(block, s);
 	return { block, state: s };
@@ -111,12 +128,22 @@ export async function checkBlock(state: State, block: Proposed, now?: number): P
 	if (block.txs.length > maxTx(state)) throw new Error('too many transactions');
 	if (state.heart && (fits(block.txs, block.txs.length, roomOf(state)) < block.txs.length || !cargoFits(block.txs, roomOf(state).bytes))) throw new Error('the block is too big');
 	if (state.heart && now !== undefined && block.time > now - BLOB.freshMs && sidesMissing(block.txs)) throw new Error('a file\'s bytes are missing');
+	const raffle = raffleOn(state, block.height) && regLive(state, block.proposer), t = (block as Block).ticket;
+	if (raffle) {
+		// the maker's own node signed exactly this block with the one ticket the chain holds for it now
+		const why = ticketFits(state, block.proposer, t); if (why) throw new Error(why);
+		// one key of the set the chain holds for this node now, proven by its path to the set's fingerprint
+		if (typeof t!.seed !== 'string' || typeof t!.sig !== 'string' || setUp(wotsRoot(t!.seed, t!.sig, ticketMessage(headerMessage(state.chain, block))), t!.leaf, t!.path) !== regOf(state, block.proposer)!.root) throw new Error('the block is not signed by its maker\'s ticket');
+		if (round > 0 && block.time < state.time + round * RULES.rankWaitMs) throw new Error(`a backup maker (rank ${round}) made its block before its turn`);
+	} else if (t !== undefined) throw new Error('blocks carry tickets from the raffle chain\'s block on');
 	const s = fork(state);
 	await together(block.txs);
 	if (!s.started) s.started = block.time;
+	await sunCatchUp(s, block.time);
 	for (const tx of block.txs) await applyTx(s, tx, block.time, block.proposer);
 	endBlock(s, block.height, round, block.proposer, block.time);
 	await sunBlock(s, block.time, block.txs.length, block.proposer, bytesOf(block.txs));
+	if (raffle) ticketUsed(s, block.proposer, t!, block.time);
 	if ((await txRootOf(block.txs)) !== block.txRoot) throw new Error('transactions do not match the block');
 	if ((await stateRoot(s)) !== block.stateRoot) throw new Error('state does not match the block');
 	s.height = block.height; s.time = block.time; s.last = await blockHash(state.chain, block);
@@ -145,14 +172,31 @@ export async function verifyCommit(state: State, block: Block): Promise<void> {
 /** Check a block fully against the state before it. Returns the state after it, or throws with the reason. */
 export async function verifyBlock(state: State, block: Block, now?: number): Promise<State> {
 	const next = await checkBlock(state, block, now);
-	await verifyCommit(state, block);
+	if (isTicketBlock(state, block)) {
+		// the raffle chain: the maker's ticket is the block's signature; nobody votes, so no account key signs anything
+		const c = block?.commit;
+		if (!c || c.round !== (block.round ?? 0) || !Array.isArray(c.sigs) || c.sigs.length) throw new Error('a ticket-signed block carries no votes');
+	} else await verifyCommit(state, block);
 	return next;
 }
+/** is this a block made under the raffle chain's rules by a started node (signed by its ticket, with no votes)? */
+export const isTicketBlock = (state: State, block: Proposed) => raffleOn(state, block.height) && regLive(state, block.proposer);
 
 /** Make a block and sign it with one validator. Final by itself only on a chain with a single validator;
     with more, the other signatures come from the agreement between validators (consensus.ts). */
-export async function produceBlock(state: State, txs: Tx[], time: number, by: Signer, round = 0, skip = false): Promise<{ block: Block; state: State }> {
-	const made = await makeBlock(state, txs, time, by.address, round, skip);
+export async function produceBlock(state: State, txs: Tx[], time: number, by: Signer, round = 0, skip = false, book?: TicketBook): Promise<{ block: Block; state: State }> {
+	// under the raffle chain's rules the block is signed with the node's ticket book: the next ticket the chain holds for it
+	const reg = raffleOn(state, state.height + 1) && regLive(state, by.address) ? regOf(state, by.address) : null;
+	if (reg && !book) throw new Error('this node has no ticket book');
+	const i = reg ? reg.n : 0, t = reg ? book!.next(i) : undefined;
+	if (reg && book!.root(i) !== reg.root) throw new Error('this ticket book is not the one the chain holds for this node (moved, or a different book)');
+	const made = await makeBlock(state, txs, time, by.address, round, skip, t);
+	if (reg) {
+		// signed by the ticket alone: no vote, and the account's secret is not needed (a node holds none)
+		const block: Block = { ...made.block, ticket: { ...(made.block as Block).ticket!, ...book!.sign(i, headerMessage(state.chain, made.block)) }, commit: { round, sigs: [] } };
+		keepReceipts(block, made.state);
+		return { block, state: made.state };
+	}
 	const sig = await signVote(state.chain, 'precommit', made.block.height, round, made.state.last, by);
 	if (!(await verify(by.address, voteMessage(state.chain, 'precommit', made.block.height, round, made.state.last), sig))) throw new Error('that secret does not belong to that validator');
 	const block: Block = { ...made.block, commit: { round, sigs: [{ validator: by.address, sig }] } };

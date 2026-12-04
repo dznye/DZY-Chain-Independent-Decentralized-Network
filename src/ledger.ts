@@ -1,19 +1,22 @@
 import { rootCacheFor, stateRootOf } from './root.ts';
 import { wotsRoot } from './wots.ts';
+import { foldIn, revealFits, setUp, ticketMessage, type Rnd } from './tickets.ts';
 import { emptyOf, keysOf, peek } from './layer.ts';
 import { canon, fromSolana, merkleRoot, sha256, sha256Bytes, sign, toBase58, verify } from './crypto.ts';
 import { personalSigner } from './secp.ts';
 import { btcAddress, btcMessageSigners, BTC_FLOOR, checkHeader, merkleRootOf, opReturnData, parseTx, sha256 as btcSha256 } from './btc.ts';
 import { checkCall, checkProgram, ContractFailure, LIMITS, run, type Program, type Value, type World } from './contracts.ts';
-import { backAdded, backGone, benchable, bondAdded, clockAfter, coinFee, curveOf, drawHeartCrew, grantOf, HEART, KEPT, keptAdd, keptTimes, newEntries, payPrice, seatFor, setIndexPrice, sizeFees, spotPrice, takeBacking, unitsFor, heartCoin, instantLeft, instantUse, mayVouch, missed as missedTurn, ownHours, FUTURE, PROOF, roomOf, startFuture, workAdd, startHeart, startProof, startTime, vouched, vouchers, turnFor, type HeartState } from './heart.ts';
+import { turnWithout } from './heart.ts';
+import { backAdded, backGone, benchable, bondAdded, clockAfter, coinFee, crewSource, curveOf, drawHeartCrew, grantOf, HEART, KEPT, keptAdd, keptTimes, newEntries, payPrice, seatFor, setIndexPrice, sizeFees, spotPrice, takeBacking, unitsFor, heartCoin, instantLeft, instantUse, mayVouch, missed as missedTurn, ownHours, FUTURE, PROOF, roomOf, startFuture, workAdd, startHeart, startProof, startTime, vouched, vouchers, turnFor, type HeartState } from './heart.ts';
 import { EVM_HANDLERS, EVM_RULES, evmHeld, type EvmAcct, type EvmState } from './evmledger.ts';
-import { BLOB_HANDLERS, blobHeld, royaltyIn, type Blob, type BlobBank, type Col, type Drop, type Look, type Nft } from './blobs.ts';
+import { BLOB_HANDLERS, blobHeld, NFT_UP, nftUpOn, royaltyIn, type Blob, type BlobBank, type Col, type Drop, type Look, type Nft } from './blobs.ts';
 import { checkOp, isOwner, layerRoot, opMessage, ZONE_HANDLERS, zoneHeld, type Bank, type Batch, type Dep, type Layer } from './zones.ts';
 import { RULES as V2 } from '../v2/rules.mjs';
 import { saleBackFor, saleCost, salePrice, saleUnitsFor } from '../v2/sale.mjs';
 import { lockOf, lockOut, SUN_SUPPLY } from './sun.ts';
-import { charge as sunCharge, creditCovers, creditUse, lockFreeLeft, lockFreeUse, policyRate, openTickets, receive as sunReceive, refund as sunRefund, spend as sunSpend, SUN_HANDLERS, sunBlock, sunGenesis, sunHeld, sunPayment, sunPays, sunSupply, sunView, toSun, MAX_SUN_LOCKS, type SunState } from './sun.ts';
-export { openTickets, sunBlock, sunGenesis, sunPayment, sunSupply, sunView };
+import { charge as sunCharge, creditCovers, creditUse, lockFreeLeft, lockFreeUse, policyRate, openTickets, receive as sunReceive, refund as sunRefund, spend as sunSpend, SUN_HANDLERS, sunBlock, sunCatchUp, sunGenesis, sunHeld, sunPayment, sunPays, sunSupply, sunView, toSun, MAX_SUN_LOCKS, type SunState } from './sun.ts';
+export { openTickets, sunBlock, sunCatchUp, sunGenesis, sunPayment, sunSupply, sunView };
+export { drawDue, SLEEP, sleepFrom, sleepOn, testSleepFrom } from './sun.ts';
 export { creditView, economyView, lockFreeLeft } from './sun.ts';
 export { MIN_BUY, SUN_BURN, SUN_DOLLARS, sunBuyProblem, sunMemo } from './sun.ts';
 
@@ -108,6 +111,18 @@ export const RULES = {
 	   checker that day, and checkers share checkerShareBp of the day's work pay (the wage less its bonus), by stake. A node without a public address
 	   checks only; it is never drawn to make blocks */
 	recentBlocks: 64, checkerMinHours: 12, checkerShareBp: 2000,
+	/* the raffle chain (RAFFLE-CHAIN.md 0): a node is started by its owner's account with a stake held for a fixed term,
+	   between regMinDays and regMaxDays */
+	regMinDays: 30, regMaxDays: 5 * 365,
+	/* blocks under those rules need no votes (the maker's ticket is its signature; forks.ts picks the best chain). The maker drawn
+	   at rank r for a height may make it only rankWaitMs x r after the block before: the first drawn goes first, and a backup
+	   only when those before it have had their time. A block is final when finalDepth blocks stand on it. */
+	rankWaitMs: 3_000, finalDepth: 12,
+	/* the power that makes a block final is counted against the crew as it stood at the last final block (on a branch of its
+	   own, a cut-off node sees the others miss their turns and be benched; that must not let it finalize alone). Only when
+	   nothing has become final for finalStallMs does the crew of the newer block count instead, so the chain still settles if
+	   more than a third of the power is gone for good (as Ethereum's inactivity leak) */
+	finalStallMs: 24 * 60 * 60_000,
 	commissionDefaultBp: 1000, // an operator keeps 10% of its pay before its backers' share, unless it sets its own
 	reporterPct: 10, // share of that penalty paid to whoever sent the proof; the rest goes to the treasury
 	/* delegation: holders back a validator with their DZY (it counts toward its seat and its say, and shares its penalty) */
@@ -327,6 +342,11 @@ export interface ContractEvent { h: number; v?: Value; failed?: string; by?: str
 export interface Channel { a: string; b: string; asset: string; total: number; fundedA: number; fundedB: number; closing?: { nonce: number; a: number; b: number; at: number; by: string } }
 export interface Side { asset: string; amount: number }
 /** `until`: the offer can no longer be taken after this time (then anyone may close it, and the maker gets it back) */
+/** A node started by its owner's account (the raffle chain, RAFFLE-CHAIN.md 0): `amt` DZY of the account's stake held until
+    chain minute `end`; the node's ticket book (one-time hash keys, wots.ts) starts at `root` and has signed `n` blocks; `seed` is the top of
+    its random chain. `stop`: out of the raffle until moved to a machine again; the stake stays held all the same. `hand`: a key
+    made on the node that can sign one thing, the node's check-ins (that it is up), so the account key never sits on the node. */
+export interface Reg { amt: number; at: number; end: number; root: string; seed: string; n: number; stop?: true; /** the node's hand key: it signs node.checkin for this account and nothing else */ hand?: string; /** the node's last ticket sets before `root` (newest last): a double block signed with one of them can still be proven */ was?: string[]; /** the node's own vault signing key's address (0x...): it signs vault payouts it checked on the chain */ vault?: string }
 export interface Offer { maker: string; give: Side; want: Side; until?: number }
 /** one completed trade: the maker sold `sold` and was paid `paid`, by `taker`, in block `h` at time `t` */
 export interface Trade { h: number; t: number; offer: string; maker: string; taker: string; sold: Side; paid: Side; via?: string }
@@ -498,6 +518,14 @@ export interface State {
 	offers: Record<string, Offer>;
 	/** locked-up DZY of everyone who stakes (absent until someone does) */
 	stakes?: Record<string, Stake>;
+	/** the raffle chain: each account's node, started by the account for a fixed term (absent until one is) */
+	regs?: Record<string, Reg>;
+	/** ticket book roots and random chain tops nodes moved away from: never named again (a stolen book stays dead) */
+	usedRegKeys?: string[];
+	/** the personal contracts were closed into the shared reserve (the shop, closeContracts) */
+	shop?: 1;
+	/** the chain's own random value, made from the reveals of the nodes' random chains (tickets.ts): it seeds the raffle */
+	rnd?: Rnd;
 	/** true once staking has taken over choosing the validators from the starting set */
 	staked?: true;
 	/** programs on the chain, by their address (absent until one is deployed) */
@@ -620,6 +648,19 @@ export async function genesis(chain: string, authority: string, time = 0, valida
 	};
 }
 
+/** how many of a node's past ticket sets the chain remembers (so a double block can be proven for a while after) */
+export const TICKET_MEMORY = 16;
+/** what a block's header says, as signed: its hash is the hash of this (block.ts uses it) */
+export const blockHeaderMessage = (chain: string, b: { height: number; prev: string; time: number; txRoot: string; stateRoot: string; proposer: string; round?: number; ticket?: { next?: string; reveal?: string } }) =>
+	'dzy-block:' + canon({ chain, height: b.height, prev: b.prev, time: b.time, txRoot: b.txRoot, stateRoot: b.stateRoot, proposer: b.proposer, round: b.round || undefined, next: b.ticket?.next, reveal: b.ticket?.reveal });
+/** the ticket set a header was signed from ('' when it is not signed by a ticket) */
+function headerSet(chain: string, h: Record<string, unknown>): string {
+	const t = h.ticket as Record<string, unknown> | undefined;
+	if (!t || typeof t !== 'object' || typeof t.seed !== 'string' || typeof t.sig !== 'string') return '';
+	for (const k of ['prev', 'txRoot', 'stateRoot', 'proposer']) if (typeof h[k] !== 'string') return '';
+	if (!Number.isSafeInteger(h.height) || !Number.isSafeInteger(h.time) || (h.round !== undefined && !Number.isSafeInteger(h.round))) return '';
+	return setUp(wotsRoot(t.seed, t.sig, ticketMessage(blockHeaderMessage(chain, h as never))), t.leaf, t.path);
+}
 /** the exact text a validator signs when it votes; `block` is a block hash, or null for "no block this round" */
 export const voteMessage = (chain: string, type: 'prevote' | 'precommit', height: number, round: number, block: string | null) =>
 	'dzy-vote:' + canon({ chain, type, height, round, block });
@@ -652,6 +693,7 @@ function plainFee(s: State, tx: Pick<Tx, 'from' | 'type' | 'data'>): number {
 	if (tx.type === 'contract.call' || tx.type === 'contract.deploy') return gasFee(s, gasLimitOf(tx.data));
 	if (s.heart && tx.type === 'node.checkin' && isCandidate(s, tx.from) && canon(tx.data).length <= 1_000) return 0; // a validator saying it is there (at most one every few minutes): part of running the chain, and a small one must not be eaten by it
 	if (tx.type === 'ticket.answer') return 0; // collecting a raffle prize is free (and each ticket can be collected once)
+	if ((tx.type === 'x.price' || tx.type === 'evidence' || tx.type === 'ticket.evidence') && s.regs && regLive(s, tx.from) && s.validators.includes(tx.from)) return 0; // the raffle chain: a maker's prices and proofs of cheating, part of running the chain
 	if (tx.type === 'credit.take' && s.sun) return 0; // taking starter credit: an account with no DZY could not pay (limited to creditPerDay a day)
 	if ((tx.type === 'sun.attest' || tx.type === 'sun.btc') && s.validators.includes(tx.from)) return 0;
 	if (tx.type === 'transfer.many' && Array.isArray(tx.data?.to)) return (s.fee ?? 0) * Math.max(1, Math.ceil(tx.data.to.length / 20)); // one fee per 20 payments: by size, like gas // validators confirming a purchase: part of running the chain
@@ -741,10 +783,11 @@ function depositCounts(s: State, height: number, pay: { net: string; coin: strin
 	const vaultTotal = Object.entries(x.vaults).filter(([k]) => k.endsWith(':' + coin)).reduce((n, [, v]) => n + v, 0);
 	x.vaults[held] = (x.vaults[held] ?? 0) + amount;
 	const price = xPrice(s, coin, time), usd = price === null ? 0n : (B(amount) * B(price)) / 10n ** B(X_COINS[coin].decimals);
-	const parked = !!o || isParked(s, to) || !!retiredOf(s, coin); // (a retired coin buys no DZY: it stays the payer's own)
-	const capped = !xUnlimited(s, height), units = parked || price === null || (capped && (amount > lim.deposit || vaultTotal + amount > lim.vault)) || u.salePot <= 0 ? 0 : indexOn(s) ? indexBuyUnits(s, usd, time) : N(unitsFor(s, usd, s.heart ? xFloor(s, time) : null));
+	const parked = !!o || isParked(s, to) || !!retiredOf(s, coin) || !shopCoin(s, coin, height); // (a retired coin, or one off the shop's list, buys no DZY: it stays the payer's own)
+	const counts = !parked && price !== null && shopOn(s, height) ? shopValue(s, coin, amount, usd, time) : usd; // the haircut and the cap (from the shop's block)
+	const capped = !xUnlimited(s, height), units = parked || price === null || (capped && (amount > lim.deposit || vaultTotal + amount > lim.vault)) || u.salePot <= 0 ? 0 : indexOn(s) ? indexBuyUnits(s, counts, time) : N(unitsFor(s, counts, s.heart ? xFloor(s, time) : null));
 	const given = units > 0 && units <= u.salePot ? units : 0;
-	if (given && indexOn(s)) indexBought(s, usd, time); // its fee washes (at the price it bought at, before the coin counts)
+	if (given && indexOn(s)) indexBought(s, counts, time); // its fee washes (at the price it bought at, before the coin counts)
 	if (given) { u.salePot -= given; u.sold += given; add(s, to, NATIVE, given); if (indexOn(s) || reserveOn(s, height)) { claimAsset(s, coin); potAdd(s, coin, amount); } else lockAdd(s, `${to}:${coin}`, amount); } // into the shared reserve (before it: locked in the buyer's own name)
 	else { claimAsset(s, coin).supply += amount; claimAsset(s, coin).minted += amount; add(s, to, 'x' + coin, amount); } // free coin, theirs: to trade or take straight back
 	(s.xseen ??= {})[seen] = { at: time, to, coin, amount, dzy: given };
@@ -761,6 +804,67 @@ function depositCounts(s: State, height: number, pay: { net: string; coin: strin
      every move, are what lift DZY over time.
    Locks made before stay as they were (their owners close them as before). */
 const RESERVE_FROM: Record<string, number> = { 'dznye-mainnet': 11_400 };
+/* The shop (4 Dec 2026, the owner: "like gold: you give value in dollars, I give the same value in DZY; no personal contracts;
+   buy with anything that has a dollar value, and upgrade the list as coins change or die").
+   From SHOP_FROM, DZY has one price, in dollars, and is bought and sold through the one shared reserve against the ACCEPTED
+   coins: a list the chain upgrades by block (SHOP_COINS), never fixed in the rules. A coin outside the list buys nothing: it
+   stays its payer's own, free to take back. Every deposit counts at the agreed price (more than two thirds of the makers'
+   say, within 2%, the middle reading, no older than an hour); a coin that can fall (not a stable) counts a little under, the
+   HAIRCUT, and may be at most CAP_BP of the reserve (past it, the deposit is the payer's own to take back), so a sharp fall
+   in one coin, or a stale price, cannot cost the others much. The reserve's dollar value is what sets the price.
+   And the chain makes no new personal contracts that hold DZY or coin: no new DZY locks (sun.ts), no new DUSD loans.
+   Everything made before stays as promised. Node stakes (the raffle) are not contracts of this kind: they run the chain. */
+const SHOP_FROM: Record<string, number> = { 'dznye-mainnet': 28_975 }; // mainnet: set 4 Dec 2026 (live height 28,945)
+const SHOP_COINS: Record<string, { from: number; coins: readonly string[] }[]> = {};
+const STABLE_COINS: ReadonlySet<string> = new Set(['USDC', 'USDT']);
+const SHOP_DEFAULT: readonly string[] = ['USDC', 'USDT', 'ETH', 'BTC', 'SOL'];
+/** what a coin that can fall counts under, in basis points (a stable counts in full) */
+const HAIRCUT_BP: Record<string, number> = { BTC: 100, ETH: 100, SOL: 100 };
+const HAIRCUT_OTHER_BP = 200;
+/** the most of the reserve one coin that can fall may be, in basis points; below FREE_USD µ$ of it, no cap (a young reserve) */
+const CAP_BP = 4_000, CAP_FREE_USD = 10_000_000_000n;
+const TEST_SHOP = new Map<string, { from: number; coins?: readonly string[] }>();
+/** TEST ONLY: the block a test chain opens the shop from, and the accepted coins (null: back to the rule) */
+export function testShopFrom(chain: string, height: number | null, coins?: readonly string[]) { if (height === null) TEST_SHOP.delete(chain); else TEST_SHOP.set(chain, { from: height, coins }); }
+export const shopFrom = (chain: string) => TEST_SHOP.get(chain)?.from ?? (Object.hasOwn(SHOP_FROM, chain) ? SHOP_FROM[chain] : Infinity);
+export const shopOn = (s: State, height: number = s.height + 1) => height >= shopFrom(s.chain);
+/** the coins DZY is bought and sold with at this height */
+export function shopList(chain: string, height: number): readonly string[] {
+	const t = TEST_SHOP.get(chain);
+	if (t) return t.coins ?? SHOP_DEFAULT;
+	let list: readonly string[] = SHOP_DEFAULT;
+	for (const e of SHOP_COINS[chain] ?? []) if (height >= e.from) list = e.coins;
+	return list;
+}
+/** may this coin buy DZY, or be paid for DZY, now? */
+export const shopCoin = (s: State, coin: string, height: number = s.height + 1) => !shopOn(s, height) || (shopList(s.chain, height).includes(coin) && !retiredOf(s, coin));
+export const haircutBp = (coin: string) => STABLE_COINS.has(coin) ? 0 : (HAIRCUT_BP[coin] ?? HAIRCUT_OTHER_BP);
+/** the shop as wallets see it: on or not, from which block, the coins it takes now, each coin's haircut, the cap */
+export function shopView(s: State) {
+	const from = shopFrom(s.chain), coins = [...shopList(s.chain, s.height + 1)].filter((c) => xLive(s, c) && !retiredOf(s, c));
+	return { on: shopOn(s), from: Number.isFinite(from) ? from : null, coins, haircutBps: Object.fromEntries(coins.map((c) => [c, haircutBp(c)])), capBps: CAP_BP, capFreeUsd: N(CAP_FREE_USD) };
+}
+/** what a deposit of `usd` µ$ of `coin` counts for after the haircut, or 0 when the coin would pass its cap of the reserve */
+function shopValue(s: State, coin: string, amount: number, usd: bigint, time: number): bigint {
+	const cut = haircutBp(coin), counted = (usd * B(10_000 - cut)) / 10_000n;
+	if (!cut) return counted;
+	const f = xFloor(s, time), price = xPrice(s, coin, time);
+	if (!f || price === null) return counted;
+	const have = ((B(s.x?.pot?.[coin] ?? 0) + B(amount)) * B(price)) / 10n ** B(X_COINS[coin].decimals), total = f.usd + usd;
+	return have * 10_000n > total * B(CAP_BP) && have > CAP_FREE_USD ? 0n : counted;
+}
+/** At the end of block SHOP_FROM, once (the owner: "move the personal contracts to the pool, so no DZY is lost, and close
+    them"): every DZY lock ends and its DZY go back to their owner, free; every coin still locked in a buyer's name (from before
+    the shared reserve) joins the reserve, and its owner keeps the DZY it bought (sold back to the reserve at the chain's price,
+    any time). Nothing is taken from anyone and nothing is made: the 12,000,000 stay exact, and every coin is still counted.
+    Loans are left to run (none can close without its debt repaid); node stakes stay, they keep the chain running. */
+function closeContracts(s: State) {
+	if (!s.sun || s.shop) return;
+	s.shop = 1;
+	for (const a of Object.keys(s.sun.locks ?? {}).sort()) for (const l of [...(s.sun.locks[a]?.list ?? [])]) { const { amt } = lockOut(s, a, l.id); if (amt > 0) add(s, a, NATIVE, amt); }
+	const m = locksOfX(s);
+	if (m) for (const k of Object.keys(m).sort()) { const coin = k.slice(k.lastIndexOf(':') + 1), n = m[k]; delete m[k]; potAdd(s, coin, n); }
+}
 const TEST_RESERVE = new Map<string, number>();
 /** TEST ONLY: the block a test chain's sale fills the shared reserve from (null: back to the rule) */
 export function testReserveFrom(chain: string, height: number | null) { if (height === null) TEST_RESERVE.delete(chain); else TEST_RESERVE.set(chain, height); }
@@ -875,30 +979,45 @@ function priceGone(s: State, coin: string, time: number) {
      fee at the index price from that coin: the coin joins the reserve, the DZY come from the unsold, so the fee is backed
      like any DZY bought. The amount traded shrinks by that much when it would not fit (a minimum shrinks with it).
    Returns the data the transaction runs with, and how to undo what it did if the transaction is refused. */
-function feeFromTrade(s: State, tx: Tx, payer: string, fee: number): { data: Record<string, unknown>; undo: () => void } | null {
+type FeeTrade = { data: Record<string, unknown>; lay: () => void; lift: () => void; make: () => void; undo: () => void };
+function feeFromTrade(s: State, tx: Tx, payer: string, fee: number): FeeTrade | null {
 	const d = tx.data, bal = balanceOf(s, payer, NATIVE);
 	const shrink = (amount: number, to: number) => ({ ...d, amount: to, ...(tx.type === 'swap' && isAmount(d.min) ? { min: Math.max(1, Math.floor((Number(d.min) * to) / amount)) } : {}) });
 	if (tx.type === 'swap' && d.give === NATIVE && isAmount(d.amount)) {
 		const amount = Number(d.amount);
-		return bal >= fee && bal - fee < amount && bal >= amount ? { data: shrink(amount, bal - fee), undo: () => {} } : null;
+		return bal >= fee && bal - fee < amount && bal >= amount ? { data: shrink(amount, bal - fee), lay: () => {}, lift: () => {}, make: () => {}, undo: () => {} } : null;
 	}
 	if (bal >= fee) return null;
 	const coin = tx.type === 'swap' ? (typeof d.give === 'string' && isXClaim(s, d.give) ? d.give.slice(1) : null) : (tx.type === 'x.sell' || tx.type === 'reserve.give') && typeof d.coin === 'string' && own(X_COINS, d.coin) ? d.coin : null;
 	if (!coin || !own(s.assets, 'x' + coin) || !isAmount(d.amount)) return null;
+	if (!shopCoin(s, coin)) return null; // off the shop list: it buys no DZY, a fee included
 	const need = fee - bal, p = indexPrice(s), price = xPrice(s, coin);
 	if (!p || !price || need > s.sun!.salePot) return null;
 	const units = N((B(need) * B(p) * 10n ** B(X_COINS[coin].decimals) + B(DZY) * B(price) - 1n) / (B(DZY) * B(price))); // rounded up: never less than the fee
 	const has = balanceOf(s, payer, 'x' + coin), amount = Number(d.amount);
 	if (units <= 0 || has < units || amount <= 0) return null;
-	sub(s, payer, 'x' + coin, units); s.assets['x' + coin].supply -= units; potAdd(s, coin, units);
-	s.sun!.salePot -= need; s.sun!.sold += need; add(s, payer, NATIVE, need);
-	const undo = () => { sub(s, payer, NATIVE, need); s.sun!.salePot += need; s.sun!.sold -= need; xOf(s).pot![coin] -= units; s.assets['x' + coin].supply += units; add(s, payer, 'x' + coin, units); };
-	return { data: amount + units > has ? shrink(amount, has - units) : d, undo };
+	// Nothing changes before the transaction has passed every check (a refused one must leave no trace, or a block maker that
+	// tried it would hold a state no other node has). For the checks the purchase is laid on the bare numbers only (lay) and
+	// taken off exactly (lift); it is made for real, with the Sun's bookkeeping (deposit clocks, credit), only once (make).
+	const acct = s.accounts[payer], u = s.sun!, x = s.x!, was = { hadDzy: own(acct.bal, NATIVE), dzy: acct.bal[NATIVE], has: acct.bal['x' + coin], sup: s.assets['x' + coin].supply, hadPots: !!x.pot, hadPot: !!x.pot && own(x.pot, coin), pot: x.pot?.[coin], salePot: u.salePot, sold: u.sold };
+	const lay = () => { acct.bal[NATIVE] = (was.dzy ?? 0) + need; acct.bal['x' + coin] = was.has - units; s.assets['x' + coin].supply = was.sup - units; (x.pot ??= {})[coin] = (was.pot ?? 0) + units; u.salePot = was.salePot - need; u.sold = was.sold + need; };
+	const lift = () => {
+		if (was.hadDzy) acct.bal[NATIVE] = was.dzy; else delete acct.bal[NATIVE];
+		acct.bal['x' + coin] = was.has; s.assets['x' + coin].supply = was.sup; u.salePot = was.salePot; u.sold = was.sold;
+		if (was.hadPot) x.pot![coin] = was.pot!; else if (x.pot) { delete x.pot[coin]; if (!was.hadPots) delete x.pot; }
+	};
+	const make = () => { sub(s, payer, 'x' + coin, units); s.assets['x' + coin].supply -= units; potAdd(s, coin, units); u.salePot -= need; u.sold += need; add(s, payer, NATIVE, need); };
+	// before the shop's block, the old way, so every block made before it checks out the same: made first, undone if refused
+	const undo = () => { sub(s, payer, NATIVE, need); u.salePot += need; u.sold -= need; xOf(s).pot![coin] -= units; s.assets['x' + coin].supply += units; add(s, payer, 'x' + coin, units); };
+	return { data: amount + units > has ? shrink(amount, has - units) : d, lay, lift, make, undo };
 }
 /** what a hash key signs: for this chain, this account and this turn only */
 export const qMessage = (chain: string, account: string, n: number, d: { root: string; key?: string; only?: boolean; act?: unknown }) => 'dzy-q:' + canon({ chain, account, n, root: d.root, ...(d.key === undefined ? {} : { key: d.key }), ...(d.only === undefined ? {} : { only: d.only }), ...(d.act === undefined ? {} : { act: d.act }) });
 /** what a hash key may do as its account, in one step */
-const Q_ACTS: ReadonlySet<string> = new Set(['transfer', 'transfer.many', 'stake.unbond', 'stake.withdraw', 'stake.undelegate', 'stake.claim', 'offer.create', 'offer.cancel', 'swap', 'x.sell', 'x.close', 'key.add', 'key.remove', 'name.set', 'lock.stake']);
+/** what a node's hand key may sign for its account (the raffle chain): its check-ins and its duties in running the chain,
+    each free of fees. Nothing that moves the account's coins, stake or keys. */
+export const NODE_DUTIES: ReadonlySet<string> = new Set(['node.checkin', 'x.price', 'xoffer.attest', 'order.attest', 'sun.attest', 'sun.btc', 'ticket.answer', 'evidence', 'ticket.evidence']);
+const Q_ACTS: ReadonlySet<string> = new Set(['transfer', 'transfer.many', 'stake.unbond', 'stake.withdraw', 'stake.undelegate', 'stake.claim', 'offer.create', 'offer.cancel', 'swap', 'x.sell', 'x.close', 'key.add', 'key.remove', 'name.set', 'lock.stake', 'node.register', 'node.move', 'node.stop', 'node.renew', 'node.vault']);
 /** stake that came from locks and is still held */
 export const keptNow = (s: State, st: Stake) => (st.kept ?? []).filter((k) => k.m > (s.sun?.minute ?? 0)).reduce((n, k) => n + k.n, 0);
 export const locksOfX = (s: State) => (s.heart ? s.xlocks : s.x?.locks);
@@ -981,6 +1100,8 @@ function poolPlan(s: State, give: string, want: string, amount: number): { out: 
 function xLeg(s: State, give: string, want: string, amount: number, time: number): { out: number; run: (who: string, height: number, time: number) => void } | null {
 	if (!exchangeOn(s, s.height + 1)) return null;
 	const u = s.sun!;
+	const side = isXClaim(s, give) && want === NATIVE ? give.slice(1) : give === NATIVE && isXClaim(s, want) ? want.slice(1) : null;
+	if (side !== null && !shopCoin(s, side)) return null; // the shop list: DZY is bought and sold against its coins only
 	if (isXClaim(s, give) && want === NATIVE) {
 		const coin = give.slice(1), price = xPrice(s, coin, time);
 		if (price === null || u.salePot <= 0 || retiredOf(s, coin)) return null; // (a retired coin buys no DZY)
@@ -1784,6 +1905,7 @@ const HANDLERS: Record<string, Handler> = {
 	'x.floor'(s, from, d, _id, time) {
 		if (!exchangeOn(s)) fail('the exchange is not open on this chain');
 		const coin = xCoinOf(s, d.coin), dzy = amountOf(d.dzy), potHas = s.x?.pot?.[coin] ?? 0;
+		if (!shopCoin(s, coin)) fail('this coin is not on the shop list now');
 		if (!potHas) fail(`there is no ${coin} in the pot`);
 		if (balanceOf(s, from, NATIVE) < dzy) fail('you hold less DZY than that');
 		if (dzy > s.sun!.sold) fail('more than the sale has sold');
@@ -1808,6 +1930,7 @@ const HANDLERS: Record<string, Handler> = {
 	    most 2/3 of the coin's value. Interest (5% a year) and 0.1% on borrowing are taken from the coin when it closes, to the pot. */
 	'loan.open'(s, from, d, id, time) {
 		if (!exchangeOn(s)) fail('the exchange is not open on this chain');
+		if (shopOn(s)) fail('the chain makes no new loans: no personal contracts any more (loans made before run until closed)');
 		const coin = xCoinOf(s, d.coin), coll = amountOf(d.coll), dusd = amountOf(d.dusd);
 		if (balanceOf(s, from, 'x' + coin) < coll) fail(`you hold less free ${coin} than that`);
 		const price = xPrice(s, coin, time) ?? fail(`no agreed ${coin} price right now: try again later`);
@@ -1823,6 +1946,7 @@ const HANDLERS: Record<string, Handler> = {
 	},
 	/** borrow more on your loan, keeping it above 150% */
 	'loan.borrow'(s, from, d, _id, time) {
+		if (shopOn(s)) fail('the chain lends no more: no personal contracts any more (repay or close the loan as before)');
 		const id = d.id as string, l = loanOf(s, d.id), dusd = amountOf(d.dusd);
 		if (l.owner !== from) fail('not your loan');
 		const price = xPrice(s, l.coin, time) ?? fail(`no agreed ${l.coin} price right now: try again later`);
@@ -2940,7 +3064,7 @@ const HANDLERS: Record<string, Handler> = {
 	'stake.unbond'(s, from, d, _id, time) {
 		const amount = amountOf(d.amount), st = s.stakes && own(s.stakes, from) ? s.stakes[from] : fail('this account has nothing staked');
 		if (st.bond < amount) fail('that is more than is staked');
-		const held = keptNow(s, st); if (st.bond - amount < held) fail(`${(held / DZY).toLocaleString('en-US')} DZY of this stake came from a lock, and stays until that lock would have ended: at most ${((st.bond - held) / DZY).toLocaleString('en-US')} DZY can be taken back now`);
+		const held = keptNow(s, st); if (st.bond - amount < held) fail(`${(held / DZY).toLocaleString('en-US')} DZY of this stake came from a lock or a node's term, and stays until that ends: at most ${((st.bond - held) / DZY).toLocaleString('en-US')} DZY can be taken back now`);
 		if ((st.unbonding?.length ?? 0) >= RULES.maxUnbonding) fail(`at most ${RULES.maxUnbonding} unlocks can wait at once; withdraw first`);
 		return () => { st.bond -= amount; (st.unbonding ??= []).push({ amount, at: time + RULES.unbondDelay }); };
 	},
@@ -3014,6 +3138,87 @@ const HANDLERS: Record<string, Handler> = {
 		const seat = s.heart && url !== undefined ? seatFor(s, from, was, time) : undefined;
 		return () => { (s.nodes ??= {})[from] = { ...(url === undefined ? {} : { url }), at: time, hr, hrs, ...(s.heart ? clockAfter(s, was, time) : {}), ...(seat ? { seat } : {}), ...(d.big !== undefined ? { big: d.big as number } : {}) }; };
 	},
+	/* ---- the raffle chain: starting a node is a contract (RAFFLE-CHAIN.md 0) ----
+	   Signed by the owner's account, on the owner's own device. The node itself never holds the account's key: only its
+	   ticket book (one-time hash keys), which can sign blocks and nothing else. */
+	/** Start a node: lock `amount` DZY of this account as stake, held for `days` (no early exit), and name the node's ticket
+	    book (`root`, the first one-time key) and the top of its random chain (`seed`). */
+	'node.register'(s, from, d) {
+		if (!raffleOn(s)) fail('nodes are started by contract from the raffle chain\'s block on');
+		for (const k of Object.keys(d)) if (!['amount', 'fromStake', 'days', 'root', 'seed', 'hand', 'vault'].includes(k)) fail(`"${k}" is not expected here`);
+		if (s.stakes?.[from]?.tomb) fail('this key was caught signing two different votes and can never stake again');
+		const was = regOf(s, from), now = s.sun!.minute;
+		if (was && was.end > now) fail('this account already runs a node until its term ends: node.move gives it a new machine, node.renew a longer term');
+		// fromStake: the node is backed by ALL the DZY this account has staked already (its hours served go on as they were);
+		// else by `amount` DZY newly staked from its balance
+		const fromStake = d.fromStake === undefined ? false : d.fromStake === true ? true : fail('fromStake: true, or leave it out');
+		if (fromStake && d.amount !== undefined) fail('with fromStake the node is backed by everything already staked: name no amount');
+		const st0 = s.stakes && own(s.stakes, from) ? s.stakes[from] : null;
+		const amount = fromStake ? (st0?.bond ?? 0) : amountOf(d.amount);
+		if (amount < RULES.crewMinStake) fail(fromStake ? `this account has less than ${RULES.crewMinStake / DZY} DZY staked` : `stake at least ${RULES.crewMinStake / DZY} DZY`);
+		if (!fromStake && balanceOf(s, from, NATIVE) < amount) fail('not enough DZY');
+		const days = typeof d.days === 'number' && Number.isSafeInteger(d.days) && d.days >= RULES.regMinDays && d.days <= RULES.regMaxDays ? d.days : fail(`days: a whole number of days, ${RULES.regMinDays} to ${RULES.regMaxDays}`);
+		const { root, seed } = regKeys(s, d, null), hand = handOf(s, from, d.hand), vault = vaultOf(s, from, d.vault);
+		const end = now + days * 1440;
+		return () => {
+			if (fromStake) {
+				// every part already held (from locks) that would end sooner is held to the end of the term (a promise is only ever
+				// lengthened); what is not held yet is held from now to the end of the term
+				const st = s.stakes![from];
+				for (const k of st.kept ?? []) if (k.m > now && k.m < end) k.m = end;
+				const free = st.bond - keptNow(s, st);
+				if (free > 0) (st.kept ??= []).push({ n: free, m: end });
+			} else {
+				const clock = bondAdded(s, from, amount); sub(s, from, NATIVE, amount);
+				const st = stakeOf(s, from); st.bond += amount; (st.kept ??= []).push({ n: amount, m: end }); clock?.(st);
+			}
+			if (was) (s.usedRegKeys ??= []).push(was.root, was.seed);
+			(s.regs ??= {})[from] = { amt: amount, at: now, end, root, seed, n: 0, ...(hand ? { hand } : {}), ...(vault ? { vault } : {}) };
+		};
+	},
+	/** Give the node a new machine (a new ticket book and random chain): the term and the stake go on as they were. Also
+	    brings a stopped node back. */
+	'node.move'(s, from, d) {
+		if (!raffleOn(s)) fail('nodes are started by contract from the raffle chain\'s block on');
+		for (const k of Object.keys(d)) if (!['root', 'seed', 'hand', 'vault'].includes(k)) fail(`"${k}" is not expected here`);
+		const r = regOf(s, from) ?? fail('this account runs no node');
+		if (r.end <= s.sun!.minute) fail('this node\'s term is over: start it again with node.register');
+		const { root, seed } = regKeys(s, d, r), hand = handOf(s, from, d.hand), vault = vaultOf(s, from, d.vault);
+		if (hand && hand === r.hand) fail('a moved node needs a new hand key');
+		// a new machine: new book, new random chain, new hand key (or none); the old ones are dead for good
+		return () => { (s.usedRegKeys ??= []).push(r.root, r.seed, ...(r.hand ? [r.hand] : [])); r.root = root; r.seed = seed; r.n = 0; delete r.stop; if (hand) r.hand = hand; else delete r.hand; if (vault) r.vault = vault; else delete r.vault; };
+	},
+	/** Take the node out of the raffle (a machine lost or stolen). The stake stays held until the term ends. */
+	'node.vault'(s, from, d) {
+		if (!raffleOn(s)) fail('nodes are started by contract from the raffle chain\'s block on');
+		for (const k of Object.keys(d)) if (k !== 'vault') fail(`"${k}" is not expected here`);
+		const r = regOf(s, from) ?? fail('this account runs no node');
+		if (r.end <= s.sun!.minute) fail('this node\'s term is over');
+		const vault = vaultOf(s, from, d.vault) ?? fail('vault: the address of the node\'s vault signing key (0x...)');
+		if (vault === r.vault) fail('that is this node\'s vault key already');
+		return () => { r.vault = vault; };
+	},
+	'node.stop'(s, from, d) {
+		if (!raffleOn(s)) fail('nodes are started by contract from the raffle chain\'s block on');
+		for (const k of Object.keys(d)) fail(`"${k}" is not expected here`);
+		const r = regOf(s, from) ?? fail('this account runs no node');
+		if (r.stop) fail('this node is stopped already');
+		return () => { r.stop = true; };
+	},
+	/** Make the term longer: it ends `days` from now (never sooner than it would have). The same stake stays held to then. */
+	'node.renew'(s, from, d) {
+		if (!raffleOn(s)) fail('nodes are started by contract from the raffle chain\'s block on');
+		for (const k of Object.keys(d)) if (k !== 'days') fail(`"${k}" is not expected here`);
+		const r = regOf(s, from) ?? fail('this account runs no node'), now = s.sun!.minute;
+		if (r.end <= now) fail('this node\'s term is over: start it again with node.register');
+		const days = typeof d.days === 'number' && Number.isSafeInteger(d.days) && d.days >= RULES.regMinDays && d.days <= RULES.regMaxDays ? d.days : fail(`days: a whole number of days, ${RULES.regMinDays} to ${RULES.regMaxDays}`);
+		const end = now + days * 1440;
+		if (end <= r.end) fail('that does not make the term longer');
+		const st = s.stakes && own(s.stakes, from) ? s.stakes[from] : null, held = (st?.kept ?? []).filter((x) => x.m >= r.end).reduce((n, x) => n + x.n, 0);
+		if (!st || held < Math.min(r.amt, st.bond)) fail('this node\'s stake has changed since it started: start it again when its term ends');
+		// every held part that would end before the new end is held to it (only ever lengthened)
+		return () => { for (const k of st.kept ?? []) if (k.m >= r.end && k.m < end) k.m = end; r.end = end; };
+	},
 	/** the crew upgrade: the share of its pay an operator keeps before its backers' share (basis points, 0 to 10,000) */
 	'stake.commission'(s, from, d) {
 		const st = s.stakes && own(s.stakes, from) ? s.stakes[from] : fail('this account has nothing staked');
@@ -3035,29 +3240,24 @@ const HANDLERS: Record<string, Handler> = {
 		if (a.validator !== b.validator || a.type !== b.type || a.height !== b.height || a.round !== b.round) fail('those votes are not in the same place');
 		if (a.block === b.block) fail('those votes agree');
 		if (a.height > s.height + 1) fail('that height has not happened yet');
-		const v = a.validator, st = s.stakes && own(s.stakes, v) ? s.stakes[v] : fail('that key has nothing staked');
-		if (st.tomb) fail('that validator has already been punished');
-		if (v === from) fail('you cannot report yourself');
-		const held = st.bond + (st.unbonding ?? []).reduce((n, u) => n + u.amount, 0);
-		const penalty = mulDiv(held, crewOn(s) ? RULES.crewSlashPct : RULES.slashPct, 100), reward = mulDiv(penalty, RULES.reporterPct, 100);
-		// those who backed it lose the same share, of what backs it and of what is on its way back from it
-		const cut = (n: number) => mulDiv(n, RULES.slashPct, 100);
-		return () => {
-			let backers = 0;
-			const m = s.delegations?.[v];
-			if (m) for (const k of Object.keys(m)) { const c = cut(m[k]); m[k] -= c; backers += c; if (!m[k]) delete m[k]; }
-			if (m && !Object.keys(m).length) { delete s.delegations![v]; if (emptyOf(s.delegations!)) delete s.delegations; }
-			for (const list of Object.values(s.undelegating ?? {})) for (const u of list) if (u.v === v) { const c = cut(u.amount); u.amount -= c; backers += c; }
-			if (!s.heart?.proof) toTreasury(s, backers);
-			let left = penalty; // taken from the seat first, then from what is unlocking
-			const take = Math.min(st.bond, left); st.bond -= take; left -= take;
-			for (const u of st.unbonding ?? []) { const t = Math.min(u.amount, left); u.amount -= t; left -= t; }
-			if (st.unbonding) { st.unbonding = st.unbonding.filter((u) => u.amount > 0); if (!st.unbonding.length) delete st.unbonding; }
-			st.tomb = true; delete st.missed; delete st.jailed;
-			if (reward) add(s, from, NATIVE, reward);
-			if (s.heart?.proof) s.sun!.council.bonus += penalty - reward + backers; // the proof rules: the bonus, drawn among the honest
-			else toTreasury(s, penalty - reward);
-		};
+		return slashCheater(s, a.validator, from);
+	},
+	/** The raffle chain: proof that a node signed two different blocks on the same parent (same height, same block before).
+	    An honest node never does: it makes one block on any block. Anyone may send it; the stake behind the node is taken
+	    as for any cheating (slashCheater). The two headers are enough: each carries its ticket, and both must come from one
+	    of the node's ticket sets the chain remembers. */
+	'ticket.evidence'(s, from, d) {
+		for (const k of Object.keys(d)) if (k !== 'a' && k !== 'b') fail(`"${k}" is not expected here`);
+		const a = d.a as Record<string, unknown>, b = d.b as Record<string, unknown>;
+		if (!a || !b || typeof a !== 'object' || typeof b !== 'object') fail('a and b: the two block headers, each with its ticket');
+		if (a.proposer !== b.proposer || a.height !== b.height || a.prev !== b.prev) fail('those blocks are not by one node on the same block');
+		if (blockHeaderMessage(s.chain, a as never) === blockHeaderMessage(s.chain, b as never)) fail('those are the same block');
+		if ((a.height as number) > s.height + 1) fail('that height has not happened yet');
+		const v = a.proposer as string, r = regOf(s, v) ?? fail('that account runs no node');
+		const ra = headerSet(s.chain, a), rb = headerSet(s.chain, b);
+		if (!ra || ra !== rb) fail('those blocks are not both signed by one ticket set');
+		if (ra !== r.root && !(r.was ?? []).includes(ra)) fail('that ticket set is not one of this node\'s (or too old to prove now)');
+		return slashCheater(s, v, from);
 	},
 
 	/** The treasury pays out: grants, rewards, running the network. Only the chain's issuing key may ask, it must say
@@ -3776,6 +3976,7 @@ export function exchangeView(s: State) {
 	const dzyUsd = s.sun ? spotPrice(s) : null;
 	const pays = Object.entries(s.xpays ?? {}).slice(-50).map(([id, p]) => ({ id, ...p }));
 	return { open: exchangeOn(s), checkoutVault: checkoutV2(s), btcOrders: orderBtcOn(s), reserve: { open: reserveOn(s), from: Number.isFinite(reserveFrom(s.chain)) ? reserveFrom(s.chain) : null }, index: indexView(s), wdzy: { open: wdzyOn(s), mint: wdzyMint(s.chain), held: s.wdzy?.held ?? 0, cap: wdzyCap(s.chain) }, nftItems: { open: nftItemsOn(s), from: Number.isFinite(nftItemsFrom(s.chain)) ? nftItemsFrom(s.chain) : null }, resale: { open: resaleOn(s), from: Number.isFinite(resaleFrom(s.chain)) ? resaleFrom(s.chain) : null, ...RESALE }, fee: { bps: feeBpsOf(s), to: RULES.saleFeeTo }, from: Number.isFinite(from) ? from : null, feeBps: RULES.xFeeBps, tradeFeeBps: RULES.xTradeBps, priceMaxAgeMs: X_PRICE_AGE, priceMaxSpreadBp: X_PRICE_SPREAD_BP, dzyPrice: dzyUsd, dzySats: dzyUsd !== null && btc ? N((B(dzyUsd) * 100_000_000n) / B(btc)) : null, btcUsd: btc, floor, coins, payouts: pays,
+		shop: shopView(s),
 		dusd: { owed: s.assets.DUSD?.supply ?? 0, loans: keysOf(loansOfX(s) ?? {}).length, rateBps: RULES.loanRateBps, openBps: RULES.loanOpenBps, minBps: RULES.loanMinBps, liqBps: RULES.loanLiqBps, bonusBps: RULES.loanBonusBps } };
 }
 
@@ -3787,13 +3988,95 @@ export function exchangeView(s: State) {
    chain: the same chain and genesis, and every block before it keeps the old rules. */
 // dznye-core switched on at block 2,000 (it was replaced by dznye-mainnet before then); dznye-mainnet, the live chain,
 // and dznye-dev (the local preview's test chain) have the crew rules, checkers included, from their first block
-const CREW_FROM: Record<string, number> = { 'dznye-core': 2_000, 'dznye-mainnet': 1, 'dznye-dev': 1 };
+const CREW_FROM: Record<string, number> = { 'dznye-core': 2_000, 'dznye-mainnet': 1, 'dznye-dev': 1, 'dznye-raffle-trial': 1, 'dznye-swarm-trial': 1 };
 const TEST_CREW = new Map<string, number>();
 /** TEST ONLY: the block a test chain starts the crew rules at (null: back to the rule) */
 export function testCrewFrom(chain: string, height: number | null) { if (height === null) TEST_CREW.delete(chain); else TEST_CREW.set(chain, height); }
 export const crewFrom = (chain: string) => TEST_CREW.get(chain) ?? (Object.hasOwn(CREW_FROM, chain) ? CREW_FROM[chain] : Infinity);
 /** do the crew rules apply to block `height` (by default the next block, the one being made)? */
 export const crewOn = (s: State, height: number = s.height + 1) => height >= crewFrom(s.chain);
+/* ---------- the raffle chain (RAFFLE-CHAIN.md 0) ----------
+   Nodes started by contract: an account locks stake for a fixed term and names its node's ticket book. Off on every live chain
+   until a block is set here; test chains switch it on with testRaffleFrom. */
+const RAFFLE_FROM: Record<string, number> = { 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2, 'dznye-mainnet': 28_800 }; // mainnet: set 4 Dec 2026 (live height 28759): nodes started by contract from this block; every node runs this code before it
+const TEST_RAFFLE = new Map<string, number>();
+/** TEST ONLY: the block a test chain starts the raffle chain's rules at (null: back to the rule) */
+export function testRaffleFrom(chain: string, height: number | null) { if (height === null) TEST_RAFFLE.delete(chain); else TEST_RAFFLE.set(chain, height); }
+export const raffleFrom = (chain: string) => TEST_RAFFLE.get(chain) ?? (Object.hasOwn(RAFFLE_FROM, chain) ? RAFFLE_FROM[chain] : Infinity);
+/* Backups without repeats (4 Dec 2026): from this block a backup maker's rank is drawn from the members not drawn yet
+   (heart.ts turnWithout), so every licensed node has a turn within the first n ranks and a small one can carry on when a
+   large one stops. Rank 0 is unchanged. Live height 29,123 when set. */
+const TURNS_FROM: Record<string, number> = { 'dznye-mainnet': 29_300 };
+const TEST_TURNS = new Map<string, number>();
+/** TEST ONLY: the block a test chain draws backups without repeats from (null: back to the rule) */
+export function testTurnsFrom(chain: string, height: number | null) { if (height === null) TEST_TURNS.delete(chain); else TEST_TURNS.set(chain, height); }
+export const turnsWithout = (chain: string, height: number) => height >= (TEST_TURNS.get(chain) ?? (Object.hasOwn(TURNS_FROM, chain) ? TURNS_FROM[chain] : Infinity));
+export const raffleOn = (s: State, height: number = s.height + 1) => !!s.sun && !!s.heart && height >= raffleFrom(s.chain);
+/** the account's node, if it has one */
+export const regOf = (s: State, a: string): Reg | null => (s.regs && own(s.regs, a) ? s.regs[a] : null);
+/** A node's ticket book root and random chain top, checked: 64 hex digits each, not the same, and never used by any node
+    before (one machine's book cannot be named for two stakes, and a moved node never goes back to an old book). */
+function regKeys(s: State, d: Record<string, unknown>, was: Reg | null): { root: string; seed: string } {
+	const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+	const root = hex64(d.root) ? (d.root as string) : fail('root: the node\'s first one-time key (64 hex digits)');
+	const seed = hex64(d.seed) ? (d.seed as string) : fail('seed: the top of the node\'s random chain (64 hex digits)');
+	if (root === seed) fail('root and seed must differ');
+	if (was && (root === was.root || seed === was.seed)) fail('a moved node needs a new ticket book and a new random chain');
+	for (const r of Object.values(s.regs ?? {})) if (r.root === root || r.seed === seed || r.root === seed || r.seed === root) fail('that ticket book or random chain is already named by a node');
+	for (const u of s.usedRegKeys ?? []) if (u === root || u === seed) fail('that ticket book or random chain was used by a node before');
+	return { root, seed };
+}
+/** A node's hand key, checked: an address, not the account itself, not one of its full keys, not another node's, never used
+    before. Absent: none (the node cannot check in, so it is never drawn while check-ins decide who is online). */
+/** A node's vault signing address, checked: 0x and 40 hex digits (lower case), not already another node's. Absent: none. */
+function vaultOf(s: State, from: string, v: unknown): string | null {
+	if (v === undefined) return null;
+	const a = typeof v === 'string' && /^0x[0-9a-fA-F]{40}$/.test(v) ? v.toLowerCase() : fail('vault: the address of the node\'s vault signing key (0x and 40 hex digits)');
+	if (/^0x0{40}$/.test(a)) fail('vault: not the zero address');
+	for (const [who, r] of Object.entries(s.regs ?? {})) if (who !== from && r.vault === a) fail('that vault key is already another node\'s');
+	return a;
+}
+/** Who signs vault payouts, as every node computes it from the chain: each live licensed node that named a vault key, with a
+    say of its stake in whole DZY (at least 1), in ascending order of address (as the vault contracts want them). A vault is
+    brought to this set with setSigners, signed by more than two thirds of the set it holds now. */
+export function vaultSigners(s: State): { keys: string[]; powers: number[] } {
+	const list: [string, number][] = [];
+	for (const [a, r] of Object.entries(s.regs ?? {})) if (r.vault && regLive(s, a)) list.push([r.vault, Math.max(1, Math.floor((s.stakes?.[a]?.bond ?? 0) / DZY))]);
+	list.sort((x, y) => (x[0] < y[0] ? -1 : 1));
+	return { keys: list.map(([k]) => k), powers: list.map(([, p]) => p) };
+}
+function handOf(s: State, from: string, v: unknown): string | null {
+	if (v === undefined) return null;
+	if (!isAddr(v) || v === from) fail('hand: a key made on the node (an address), not the account itself');
+	const a = own(s.accounts, from) ? s.accounts[from] : null;
+	if (a?.keys?.includes(v as string) || (a?.agents && own(a.agents, v as string))) fail('hand: a key of its own, not one of the account\'s keys');
+	for (const r of Object.values(s.regs ?? {})) if (r.hand === v) fail('that hand key is already named by a node');
+	if ((s.usedRegKeys ?? []).includes(v as string)) fail('that hand key was used by a node before');
+	return v as string;
+}
+/** is this account's node in the raffle now: started, not stopped, its term not over */
+export const regLive = (s: State, a: string) => { const r = regOf(s, a); return !!r && !r.stop && r.end > (s.sun?.minute ?? 0) && !s.stakes?.[a]?.tomb; };
+/** What a block made under the raffle chain's rules carries besides its transactions: the maker's next ticket root and the
+    next link of its random chain (both named in the block's header, so its hash covers them), and the one-time signature
+    with the ticket the chain holds for that node now. */
+export interface Ticket { next: string; reveal: string; seed: string; sig: string; /** which key of the node's current set, and its path to the set's fingerprint */ leaf: number; path: string[] }
+/** Is `t` the right ticket content for `maker`'s next block (everything but the signature, which needs the header)? */
+export function ticketFits(s: State, maker: string, t: unknown): string | null {
+	if (!regLive(s, maker)) return 'the maker runs no node in the raffle now (node.register)';
+	if (!t || typeof t !== 'object') return "a block under the raffle chain's rules carries its maker's ticket";
+	const x = t as Record<string, unknown>, r = regOf(s, maker)!;
+	if (typeof x.next !== 'string' || !/^[0-9a-f]{64}$/.test(x.next) || x.next === r.root) return 'ticket: next, a new one-time key';
+	if (!revealFits(x.reveal, r.seed)) return "ticket: the reveal is not the next link of this node's random chain";
+	return null;
+}
+/** After a block: the maker's book moves on one ticket, its random chain one link, and the reveal is folded into the chain's
+    random value (in the crew period of the block's time) */
+export function ticketUsed(s: State, maker: string, t: { next: string; reveal: string }, time: number) {
+	const r = s.regs![maker];
+	r.was = [...(r.was ?? []).slice(-(TICKET_MEMORY - 1)), r.root];
+	r.root = t.next; r.seed = t.reveal; r.n += 1;
+	s.rnd = foldIn(s.rnd, s.last, t.reveal, Math.floor(time / RULES.crewEveryMs));
+}
 /** has this key's node checked in lately (at `time`)? */
 export const isOnline = (s: State, addr: string, time: number = s.time) => !!s.nodes && own(s.nodes, addr) && time - s.nodes[addr].at <= RULES.checkinWindowMs;
 const crewHash = (text: string) => { const b = btcSha256(new TextEncoder().encode(text)); let h = ''; for (const x of b) h += x.toString(16).padStart(2, '0'); return h; };
@@ -3810,7 +4093,7 @@ export function drawCrew(s: State, cands: string[], epoch: number): { validators
 	const list: [bigint, string][] = [];
 	let W = 0n;
 	for (const a of sorted) { const w = BigInt(weightOf(s, a)); if (w > 0n) { W += w; list.push([W, a]); } }
-	const seed = crewHash(`dznye-crew:${s.sun?.btc?.hash ?? s.last}:${epoch}`);
+	const seed = crewHash(`dznye-crew:${crewSource(s, epoch)}:${epoch}`);
 	for (let k = 0; k < size; k++) {
 		const x = BigInt('0x' + crewHash(seed + ':' + k)) % W;
 		let lo = 0, hi = list.length - 1;
@@ -3824,6 +4107,7 @@ export function drawCrew(s: State, cands: string[], epoch: number): { validators
 export const isCandidate = (s: State, addr: string) => {
 	const st = s.stakes && own(s.stakes, addr) ? s.stakes[addr] : null;
 	if (!st || st.tomb || st.jailed !== undefined) return false;
+	if (s.regs && raffleOn(s) && !regLive(s, addr)) return false; // the raffle chain: only a node started by contract is in the draw
 	if (crewOn(s)) return st.bond >= RULES.crewMinStake;
 	return st.bond * 100 >= seatPrice(s);
 };
@@ -3869,7 +4153,7 @@ function nextHeartCrew(s: State, time: number): { validators: string[]; staked: 
 	const epoch = Math.floor(time / RULES.crewEveryMs), was = s.crew;
 	if (was?.seed !== undefined && was.epoch === epoch && was.validators.every((v) => isCandidate(s, v))) return { validators: was.validators, staked: !!s.staked };
 	// the starting validators of a chain where staking has not begun: they carry on, one say each, until one of them stakes
-	const drawn = Object.keys(s.stakes ?? {}).some((a) => s.heart!.anchors.includes(a) && isCandidate(s, a)) || s.staked ? drawHeartCrew(s, time, epoch) : null;
+	const drawn = Object.keys(s.stakes ?? {}).some((a) => s.heart!.anchors.includes(a) && isCandidate(s, a)) || s.staked || (s.regs && raffleOn(s) && Object.keys(s.regs).some((a) => isCandidate(s, a))) ? drawHeartCrew(s, time, epoch) : null;
 	if (!drawn) { delete s.crew; return { validators: s.validators, staked: !!s.staked }; }
 	s.crew = { epoch, ...drawn };
 	return { validators: s.crew.validators, staked: true };
@@ -3892,6 +4176,7 @@ export function powers(s: State): Record<string, number> {
     `round` is the round in which the block was made: the validators whose turn it was in rounds 0..round-1 did not
     propose (offline, or too slow). If the round is very high the whole network was stuck, and nobody is blamed. */
 export function endBlock(s: State, height: number, round: number, proposer: string, time: number) {
+	if (height === shopFrom(s.chain)) closeContracts(s); // the shop: the personal contracts close, once
 	const vs = s.validators, n = vs.length;
 	if (crewOn(s, height)) { // checkers: the block before this one joins the recent hashes (this one's own hash is `last` once it is made)
 		const r = (s.recent ??= { h: height - 1, hashes: [] });
@@ -3905,7 +4190,8 @@ export function endBlock(s: State, height: number, round: number, proposer: stri
 		if (round > 0 && round < 2 * n) {
 			const missed = new Set<string>();
 			const pw = s.heart ? powers(s) : null;
-			for (let k = 0; k < round; k++) missed.add(pw ? turnFor(vs, pw, s.crew?.seed ?? '', height, k) : vs[(height + k) % n]);
+			const turn = turnsWithout(s.chain, height) ? turnWithout : turnFor;
+			for (let k = 0; k < round; k++) missed.add(pw ? turn(vs, pw, s.crew?.seed ?? '', height, k) : vs[(height + k) % n]);
 			missed.delete(proposer);
 			for (const v of missed) { const m = own(s.stakes, v) ? s.stakes[v] : null; if (m && !m.tomb) { m.missed = (m.missed ?? 0) + 1; if (s.heart) missedTurn(s, v); } }
 			// bench at most one validator per block, and never the last one
@@ -3941,7 +4227,7 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 		if (tx.max !== undefined && !(Number.isSafeInteger(tx.max) && tx.max > 0)) fail('max: the most fee, in whole shards');
 	}
 	const msg = txMessage(tx);
-	if (msg.length > (tx.type === 'contract.deploy' ? RULES.maxDeployChars : tx.type === 'transfer.many' ? RULES.maxBatchChars : tx.type === 'evm.run' && s.heart ? EVM_RULES.maxRaw + 1_000 : tx.type === 'x.prove' && s.heart?.proof ? RULES.maxBtcChars + 3_000 : tx.type === 'q.run' && s.heart?.fut ? FUTURE.qChars : (tx.type.startsWith('layer.') || tx.type.startsWith('blob.')) && s.heart ? RULES.maxProofChars : RULES.maxTxChars)) fail('transaction too big');
+	if (msg.length > (tx.type === 'ticket.evidence' && s.regs ? 24_000 : tx.type === 'contract.deploy' ? RULES.maxDeployChars : tx.type === 'transfer.many' ? RULES.maxBatchChars : tx.type === 'evm.run' && s.heart ? EVM_RULES.maxRaw + 1_000 : tx.type === 'x.prove' && s.heart?.proof ? RULES.maxBtcChars + 3_000 : tx.type === 'q.run' && s.heart?.fut ? FUTURE.qChars : tx.type === 'blob.look' && s.heart && nftUpOn(s, s.height + 1) ? Math.ceil(NFT_UP.lookMax / 3) * 4 + 2_000 /* a look of up to 32 KB, from the NFT upgrade */ : (tx.type.startsWith('layer.') || tx.type.startsWith('blob.')) && s.heart ? RULES.maxProofChars : RULES.maxTxChars)) fail('transaction too big');
 	if (!(await verify(tx.signer ?? tx.from, msg, tx.sig))) fail('bad signature');
 	if (tx.payer !== undefined && (typeof tx.payerSig !== 'string' || !(await verify(tx.payer, payerMessage(tx), tx.payerSig)))) fail('bad payer signature');
 	if (tx.type === 'evidence') { // a proof of cheating: both votes must really carry that validator's signature
@@ -3990,21 +4276,28 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	}
 	// No waiting below this line: the checks and the change happen as one step, so two transactions cannot interleave.
 	const acct = own(s.accounts, tx.from) ? s.accounts[tx.from] : null;
-	let agent: Agent | null = null;
+	let agent: Agent | null = null, byHand = false;
 	if (tx.signer === undefined) { if (acct?.off) fail('this key cannot sign for that account'); }
 	else if (acct?.keys?.includes(tx.signer)) { /* a full device key */ }
+	else if (s.regs && own(s.regs, tx.from) && s.regs[tx.from].hand === tx.signer) { // a node's hand key (the raffle chain)
+		if (!NODE_DUTIES.has(tx.type)) fail('a node\'s hand key only checks in and does its duties (prices, confirmations); everything else is signed by the account');
+		if (!regLive(s, tx.from)) fail('this node is not in the raffle');
+		if (tx.payer !== undefined || tx.cosigs !== undefined || tx.tip !== undefined) fail('a node\'s hand key only checks in and does its duties');
+		if (feeFor(s, tx) !== 0) fail('a node\'s hand key pays no fees: this duty is not free here');
+		byHand = true;
+	}
 	else if (acct?.agents && own(acct.agents, tx.signer)) {
 		agent = acct.agents[tx.signer];
 		if (tx.type !== 'transfer') fail('an agent key can only send');
 		if (time > agent.until) fail('this agent key has ended');
 		if (tx.data.asset !== agent.asset || !isAmount(tx.data.amount) || tx.data.amount > agent.left) fail('that is more than this agent key is allowed');
 	} else fail('this key cannot sign for that account');
-	if (acct?.multi && !agent) { // several keys must agree: count the distinct listed keys that signed
+	if (acct?.multi && !agent && !byHand) { // several keys must agree: count the distinct listed keys that signed
 		const signed = new Set([...cosigners].filter((k) => acct.multi!.keys.includes(k)));
 		if (acct.multi.keys.includes(tx.signer ?? tx.from)) signed.add(tx.signer ?? tx.from);
 		if (signed.size < acct.multi.need) fail(`this account needs ${acct.multi.need} of its ${acct.multi.keys.length} keys to sign; ${signed.size} did`);
 	}
-	if (acct?.q?.only) fail('this account moves only by its hash key (q.run)');
+	if (acct?.q?.only && !byHand) fail('this account moves only by its hash key (q.run)');
 	if (tx.payer !== undefined && own(s.accounts, tx.payer) && s.accounts[tx.payer].q?.only) fail('that payer moves only by its hash key');
 	if (tx.payer !== undefined && own(s.accounts, tx.payer) && s.accounts[tx.payer].multi) fail('an account that needs several keys cannot pay others\' fees');
 	const next = nonceOf(s, tx.from) + 1;
@@ -4030,8 +4323,11 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	const takes = fee > 0 && !bySun;
 	const fromTrade = takes && tx.payer === undefined && !agent && s.heart && indexOn(s) ? feeFromTrade(s, tx, payer, fee) : null; // the fee from the trade itself
 	const data = fromTrade?.data ?? tx.data;
+	const early = !!fromTrade && !shopOn(s); // before the shop's block: the old way (made first), so old blocks check out the same
+	const back = () => { if (early) fromTrade!.undo(); else fromTrade?.lift(); };
+	if (early) fromTrade!.make(); else fromTrade?.lay();
 	if (takes) {
-		if (balanceOf(s, payer, NATIVE) < fee) { fromTrade?.undo(); fail(tx.payer === undefined ? `every transaction costs a fee of ${fee} DZY parts; this account does not hold enough` : 'the payer does not hold enough DZY for the fee'); }
+		if (balanceOf(s, payer, NATIVE) < fee) { back(); fail(tx.payer === undefined ? `every transaction costs a fee of ${fee} DZY parts; this account does not hold enough` : 'the payer does not hold enough DZY for the fee'); }
 		before = payerAcct!.bal[NATIVE];
 		if (s.sun) payerAcct!.bal[NATIVE] = before - fee; // only for the checks below; taken for real once they pass
 		else sub(s, payer, NATIVE, fee);
@@ -4040,9 +4336,10 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	let commit: () => void;
 	try { commit = HANDLERS[tx.type](s, tx.from, data, id, time, ctx); } catch (e) {
 		if (takes) payerAcct!.bal[NATIVE] = before;
-		fromTrade?.undo();
+		back();
 		throw e;
 	}
+	if (fromTrade && !early) { if (takes) payerAcct!.bal[NATIVE] = before; fromTrade.lift(); fromTrade.make(); if (takes) before = payerAcct!.bal[NATIVE]; } // passed: the fee's purchase, for real
 	if (s.sun) { if (takes) payerAcct!.bal[NATIVE] = before; sunCharge(s, tx.from, payer, fee, bySun, entries > 0); } // the sender renews; the fee waits in the profit pot
 	account(s, tx.from).nonce = tx.nonce;
 	commit();
@@ -4124,4 +4421,33 @@ export function holdings(s: State): Record<string, number> {
 	evmHeld(s as unknown as Parameters<typeof evmHeld>[0], t); // coins among Ethereum contracts
 	zoneHeld(s, t); // coins in layers, their bonds and the deposits of questions
 	return t;
+}
+
+/** The penalty for cheating, the same for two votes and for two blocks: the cheater loses its stake's share (crewSlashPct, all
+    of it under the crew rules), including what is unlocking, and is barred for good; its backers lose slashPct; the reporter
+    gets reporterPct of the penalty; the rest goes to the treasury (or the honest validators' bonus, under the proof rules). */
+function slashCheater(s: State, v: string, from: string): () => void {
+	const st = s.stakes && own(s.stakes, v) ? s.stakes[v] : fail('that key has nothing staked');
+	if (st.tomb) fail('that validator has already been punished');
+	if (v === from) fail('you cannot report yourself');
+	const held = st.bond + (st.unbonding ?? []).reduce((n, u) => n + u.amount, 0);
+	const penalty = mulDiv(held, crewOn(s) ? RULES.crewSlashPct : RULES.slashPct, 100), reward = mulDiv(penalty, RULES.reporterPct, 100);
+	// those who backed it lose the same share, of what backs it and of what is on its way back from it
+	const cut = (n: number) => mulDiv(n, RULES.slashPct, 100);
+	return () => {
+		let backers = 0;
+		const m = s.delegations?.[v];
+		if (m) for (const k of Object.keys(m)) { const c = cut(m[k]); m[k] -= c; backers += c; if (!m[k]) delete m[k]; }
+		if (m && !Object.keys(m).length) { delete s.delegations![v]; if (emptyOf(s.delegations!)) delete s.delegations; }
+		for (const list of Object.values(s.undelegating ?? {})) for (const u of list) if (u.v === v) { const c = cut(u.amount); u.amount -= c; backers += c; }
+		if (!s.heart?.proof) toTreasury(s, backers);
+		let left = penalty; // taken from the seat first, then from what is unlocking
+		const take = Math.min(st.bond, left); st.bond -= take; left -= take;
+		for (const u of st.unbonding ?? []) { const t = Math.min(u.amount, left); u.amount -= t; left -= t; }
+		if (st.unbonding) { st.unbonding = st.unbonding.filter((u) => u.amount > 0); if (!st.unbonding.length) delete st.unbonding; }
+		st.tomb = true; delete st.missed; delete st.jailed;
+		if (reward) add(s, from, NATIVE, reward);
+		if (s.heart?.proof) s.sun!.council.bonus += penalty - reward + backers; // the proof rules: the bonus, drawn among the honest
+		else toTreasury(s, penalty - reward);
+	};
 }

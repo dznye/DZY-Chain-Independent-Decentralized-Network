@@ -2,7 +2,7 @@
    who have only ever used PayPal. It decides nothing and is not part of the chain's rules: it reads the state and the rules'
    own prices, so what it says is what will be paid. Anything it has no words for, it says so. */
 import { feeFor, itemFileFee, NATIVE, recordFee, resaleOn, RULES, usdCost, usdWorth, type State } from './ledger.ts';
-import { BLOB, lookUsd, usdFor } from './blobs.ts';
+import { BLOB, blocksOf, lookUsdAt, NFT_UP, nftUpOn, usdFor, usdForMonths } from './blobs.ts';
 import { keptTimes, newEntries } from './heart.ts';
 import { lockFreeLeft, sunPays } from './sun.ts';
 
@@ -16,6 +16,9 @@ export function money(usd: number): string {
 }
 const size = (n: number) => (n < 1_000 ? `${n} bytes` : n < 1_000_000 ? `${Math.round(n / 1_000)} KB` : `${(n / 1_000_000).toFixed(1)} MB`);
 const years = (n: unknown) => `${n} year${n === 1 ? '' : 's'}`;
+/** how long a file is kept, in words, and what that costs (µ$): "months" from the NFT upgrade, else "years" */
+const termText = (d: Record<string, unknown>) => (d.months !== undefined ? `${d.months} month${d.months === 1 ? '' : 's'}` : years(d.years));
+const termUsd = (kind: 'in' | 'out', bytes: number, d: Record<string, unknown>, up = false) => { const b = up ? blocksOf(bytes) : bytes; return ok(d.months) ? usdForMonths(kind, b, d.months) : ok(d.years) ? usdFor(kind, b, d.years) : 0; };
 const ok = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 /** what `n` units of an asset are: "5 DZY ($0.59)" */
 export function amountText(s: State, asset: unknown, n: unknown, time: number): string {
@@ -49,19 +52,19 @@ export function explain(s: State, t: { from: string; type: string; data: Record<
 		case 'stake.delegate': say(`Back a validator with ${A(NATIVE, d.amount)}`, [`Behind ${who(s, d.validator)}.`, 'You share what it earns.', 'It takes 14 days to get back.'], 'You get it back 14 days after you ask.'); careful = 'If that validator cheats, you lose 5% of it.'; break;
 		case 'lock.stake': say('Make a lock validator stake', ['It counts in the raffle for making blocks from now on, and earns as a validator does, not as a locker.', 'It stays held until the lock would have ended.'], FINAL); careful = 'A validator that signs two different blocks loses all of its stake: never run its key in two places.'; break;
 		case 'lock': say(`Lock ${A(NATIVE, d.amount)} for ${years(d.years)}`, ['You can earn from it while it is locked.'], `You get it back in ${years(d.years)}, not before.`); careful = `You cannot use it until then.`; break;
-		case 'blob.in': case 'blob.out': say('Keep a file', [`${size(Number(d.size) || 0)}, kept for ${years(d.years)}.`, 'A small picture of it can stay for ever.', `1 cent or less is held, and comes back if you close it.`], 'You can close it and get back what is left.', ok(d.size) && ok(d.years) ? usdFor(t.type === 'blob.in' ? 'in' : 'out', d.size, d.years) + price(BLOB.bond) : 0); careful = 'Others can see it. Do not keep anything private here unless you lock it first.'; break;
+		case 'blob.in': case 'blob.out': say('Keep a file', [`${size(Number(d.size) || 0)}, kept for ${termText(d)}.`, 'A small picture of it can stay for ever.', `1 cent or less is held, and comes back if you close it.`], 'You can close it and get back what is left.', ok(d.size) && termUsd(t.type === 'blob.in' ? 'in' : 'out', d.size, d, nftUpOn(s, s.height + 1)) ? termUsd(t.type === 'blob.in' ? 'in' : 'out', d.size, d, nftUpOn(s, s.height + 1)) + price(BLOB.bond) : 0); careful = 'Others can see it. Do not keep anything private here unless you lock it first.'; break;
 		case 'blob.part': say('Hand over part of a file', ['Already paid for.']); break;
-		case 'blob.look': say('Keep a small picture of a file for ever', ['Everyone can always see it. There is nothing more to pay.'], FINAL, typeof d.b === 'string' ? lookUsd(Math.floor((d.b.length * 3) / 4)) * keptTimes(s) : 0); break;
+		case 'blob.look': say('Keep a small picture of a file for ever', ['Everyone can always see it. There is nothing more to pay.'], FINAL, typeof d.b === 'string' ? lookUsdAt(Math.floor((d.b.length * 3) / 4), nftUpOn(s, s.height + 1)) * keptTimes(s) : 0); break;
 		case 'tip': say(`Tip ${A(d.asset ?? NATIVE, d.amount)}`, [`To ${who(s, d.to)}.`, '0.5% of it goes to Dznye.']); break;
 		case 'item.buy': say(`Buy “${String(d.item).slice(0, 40)}”`, [`You pay ${A(d.asset, d.amount)}.`, `From ${who(s, d.seller)}.`]); break;
 		case 'resale.list': say(`Offer your “${String(d.item).slice(0, 40)}” for ${ok(d.usd) ? money(d.usd) : 'a price'}`, ['The creator and Dznye take the resale fee out of it when it sells.'], LATER); break;
 		case 'resale.cancel': say('Take your offer back', []); undo = LATER; break;
 		case 'resale.buy': say(`Buy “${String(d.item).slice(0, 40)}” from ${who(s, d.owner)}`, [`It costs ${ok(d.usd) ? money(d.usd) : 'what is asked'}, paid with ${String(d.asset).replace(/^x/, '').slice(0, 10)}.`]); break;
 		case 'record.put': { let n = 0; try { n = recordFee(String(d.space), String(d.key), d as { value?: unknown; hash?: string; link?: string }) * keptTimes(s); } catch { /* not a form the chain takes */ } let file = 0; try { file = d.space === 'items' && resaleOn(s) ? itemFileFee(s, t.from, String(d.key), d.value) : 0; } catch { /* not a file the chain takes */ } if (file) say('Post something you sell, with its file', [`Its file: ${size(Number((d.value as Record<string, unknown>).fs) || 0)}, paid once.`, 'Anyone can see the post. Only buyers open the file.'], LATER, price(n + file)); else say('Write something down on the chain', ['Anyone can read it.', 'Only you can change it.'], LATER, price(n)); break; }
-		case 'blob.renew': say(`Keep a file ${years(d.years)} longer`, [], FINAL, blob && ok(d.years) ? usdFor(blob.kind, blob.size, d.years) : 0); break;
-		case 'blob.wake': say('Wake a sleeping file', [`Kept for ${years(d.years)}, in full quality again.`], 'You can close it if it is yours.', blob && ok(d.years) ? usdFor(blob.kind, blob.size, d.years) + price(BLOB.bond) : 0); break;
+		case 'blob.renew': say(`Keep a file ${termText(d)} longer`, [], FINAL, blob ? termUsd(blob.kind, blob.size, d, nftUpOn(s, s.height + 1)) : 0); break;
+		case 'blob.wake': say('Wake a sleeping file', [`Kept for ${termText(d)}, in full quality again.`], 'You can close it if it is yours.', blob && termUsd(blob.kind, blob.size, d, nftUpOn(s, s.height + 1)) ? termUsd(blob.kind, blob.size, d, nftUpOn(s, s.height + 1)) + price(BLOB.bond) : 0); break;
 		case 'blob.close': say('Stop keeping a file', ['What is left of its money comes back to you.']); break;
-		case 'nft.make': { const n = ok(d.copies) ? d.copies : 1, inside = ok(d.inside) ? d.inside : 0; say(n === 1 ? `Make “${String(d.name).slice(0, 40)}”, one of a kind` : `Make ${n} copies of “${String(d.name).slice(0, 40)}”`, [inside ? `Each has ${A(NATIVE, inside)} in it, which comes back to whoever burns it.` : 'You can sell, give or keep them.'], FINAL, price(RULES.assetFee + inside * n)); break; }
+		case 'nft.make': { const n = ok(d.copies) ? d.copies : 1, inside = ok(d.inside) ? d.inside : 0; say(n === 1 ? `Make “${String(d.name).slice(0, 40)}”, one of a kind` : `Make ${n} copies of “${String(d.name).slice(0, 40)}”`, [inside ? `Each has ${A(NATIVE, inside)} in it, which comes back to whoever burns it.` : 'You can sell, give or keep them.'], FINAL, (nftUpOn(s, s.height + 1) ? NFT_UP.nftUsd : price(RULES.assetFee)) + price(inside * n)); break; }
 		case 'nft.burn': { const a = typeof d.asset === 'string' && Object.hasOwn(s.assets, d.asset) ? s.assets[d.asset] : null, n = ok(d.copies) ? d.copies : 1; say(`Burn ${n} of “${a?.name ?? '?'}”`, [a?.backed?.per ? `You get ${A(NATIVE, n * a.backed.per)}.` : 'There is no money in it: you get nothing.']); careful = 'It is gone for good.'; break; }
 		case 'drop.claim': { const x = typeof d.id === 'string' && s.drops && Object.hasOwn(s.drops, d.id) ? s.drops[d.id] : null; say(`Collect “${String(d.name).slice(0, 40)}”`, [], FINAL, price((x?.price ?? 0) + BLOB.claimFee)); break; }
 		case 'col.make': say(`Start a collection: “${String(d.name).slice(0, 40)}”`, [d.royalty ? `You get ${(Number(d.royalty) / 100).toLocaleString('en-US')}% of every sale on Dznye.` : 'No royalty.'], FINAL, price(BLOB.colFee)); break;

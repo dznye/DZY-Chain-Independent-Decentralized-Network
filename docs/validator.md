@@ -1,41 +1,42 @@
-# Running a validator
+# Running a block-making node
 
-Anyone can help run the chain. Checking needs **1 DZY staked**; making blocks needs **a place**, staked (69 DZY at
-first: `GET /heart` gives `nextPlace`). What the node does depends on whether other computers can reach it:
+Anyone can help run the chain. Nodes run it together in a **swarm**, with nobody in charge, and **no account key ever sits
+on a server**. A node is a machine that copies, checks, stores and passes on blocks. It makes blocks only when its owner
+licenses it from a wallet. Rewards go to the owner's account.
 
-| | Checker (Guardian) | Validator |
+| | Checker (Guardian) | Block-making node |
 |---|---|---|
 | What it does | Copies and checks every block, and records a few times an hour which block it checked (free) | The same, and it is in the raffle for every block |
-| Stake | 1 DZY or more | A place: 69 DZY at first, doubling at every 25 validators (`nextPlace`) |
-| Needs a public address | No | Yes: other validators must reach it (`PUBLIC_URL`) |
-| Pay | On days it was seen in 12 different hours and made fewer blocks than its share: 5% of every fee, shared by stake x time | 40% of every fee, by the blocks it made (shared with its backers after its commission) |
+| Stake | 1 DZY or more | A license: at least the seat price (69 DZY at first, doubling at every 25 nodes), held for a term of 30 days to 5 years |
+| Needs a public address | No | Yes: other nodes must reach it (`PUBLIC_URL`) |
+| Keys on the machine | Its own checker key | Only its own node keys (ticket book, duty key), which own nothing |
+| Pay | On days it was seen in 12 different hours and made fewer blocks than its share: 5% of every fee, shared by stake x time | 40% of every fee, by the blocks it made, paid to the owner's account |
 | How | `node node/runner.mjs --payout <address>` (see [node.md](node.md)) | This page |
 
-**Power is stake x time (the Heart and time rules, live since blocks 8,760 and 8,820).** 1 DZY behind a validator (its
-own plus what others back it with) for 1 second online is 1 raffle shard, up to four years. Added stake starts its own
-clock. After an hour away, every second away takes 4 off; a missed turn costs a day (at most half), and 3 missed in a row
-bench it. Who makes each block, and who steps in, is drawn by raffle shards, seeded by Bitcoin. Splitting one stake over
-several keys gains nothing.
+## How it works
 
-**Proven and the starting validators.** A validator with 69 DZY and 30 days online is proven. Until 4 proven others with
-250,000 DZY between them are online, the starting validators carry the chain, and everyone else together holds at most a
-quarter of the say (then their share of 250,000 DZY, then all of it).
+- **The license.** The node makes its own keys and shows a license request (`GET /license` on the node). The owner approves
+  it from a wallet with `node.register`: the stake is held for the term, and the node is listed on the chain. Only the
+  owner's wallet ever signs anything that moves DZY. A stolen server holds nothing of value.
+- **The raffle.** Who makes each block is drawn every 10 minutes from the licensed nodes that are online, by stake x time
+  online, seeded by randomness the nodes reveal block by block. Each block is signed with a one-time key from the node's
+  ticket book, so no signature can be reused.
+- **Final.** A block is final once 12 more blocks by makers with more than two thirds of the power build on it. A payment
+  is final when its block is.
+- **Cheating.** Two blocks on one parent from one node, which any node can prove (`ticket.evidence`): the whole stake.
+- **Vault payouts.** A licensed node may name its own vault key in its license. Payouts from the vaults on other chains
+  are signed by the licensed nodes, each after checking the payout on its own copy of the chain; a vault pays only with
+  more than two thirds of them.
 
-**Cheating.** Two blocks signed at one place, which anyone can prove: the whole stake and the seat for good; the prover
-gets a part, the rest is a bonus for the honest. Confirming a payment from another chain that a guardian objected to and
-a starting validator threw out: the seat for 30 days, all raffle shards and a tenth of the stake.
-
-`GET /heart` shows every validator's stake, time online, raffle shards, whether it is proven, and its chance at the next
-block. (`GET /validators` also reports `minStake` and `seatPrice`: the rule from before the Heart upgrade, kept for
-older chains.)
+`GET /heart` shows every node's stake, time online and chance at the next block; `GET /nodes` their check-ins;
+`GET /exchange/signers` the vault signers.
 
 ## Before you start
 
-- **A machine that stays on.** A server or an always-on computer: a validator that is offline is not drawn and is not paid.
-- **A public HTTPS address** for the node: a server with a domain, or a home computer behind a tunnel (for example
-  Cloudflare Tunnel) or with port 8787 forwarded to it.
+- **A machine that stays on**, with **a public HTTPS address**: a server with a domain, a home computer behind a tunnel
+  (for example Cloudflare Tunnel), or a Cloudflare Worker (this repository's node runs there too).
 - **Node.js 24 or newer.** Nothing else to install.
-- **The price of a place** for the stake (69 DZY or more: `nextPlace` at `GET /heart`), plus a little for fees.
+- **In your wallet:** the seat price (`nextPlace` at `GET /heart`, 69 DZY or more) plus a little for the fee.
 
 ## Steps
 
@@ -46,44 +47,29 @@ older chains.)
    cd dzy
    ```
 
-2. Make the validator's key. Keep it on **this one machine only**: two machines with the same key would sign twice,
-   which the chain punishes with the operator's whole stake.
+2. Copy [validator.env.example](validator.env.example) to `node.env` and fill in **your account's address** (not its
+   secret) and the node's public address.
+
+3. Start the node:
 
    ```
-   node cli.mjs key new validator.json
+   node node/server.mjs --env node.env --data ./chain-data --host 0.0.0.0 --port 8787
    ```
 
-3. Copy [validator.env.example](validator.env.example) to `validator.env` and fill in the address and secret from
-   `validator.json`, and the public address of this node. Keep `validator.env` private: it holds the secret.
+   It copies and checks the chain from its peers, makes its own keys, and waits for a license.
 
-4. Start the node:
-
-   ```
-   node node/server.mjs --env validator.env --data ./chain-data --host 0.0.0.0 --port 8787
-   ```
-
-   It copies the chain from the peers first; wait until it reports the newest block.
-
-5. Fund and stake. Send the price of a place (plus a little for fees) to the validator's address, then:
+4. License it from your wallet. Its request is at `https://your-node.example.com/license`: a `node.register` with the
+   node's keys filled in. Add the stake and the term, and sign it with your account:
 
    ```
-   node cli.mjs stake bond --key validator.json --amount <DZY>
+   { "type": "node.register", "data": { ...the request's data..., "amount": 6900000000, "days": 1095 } }
    ```
 
-   From then on the node checks in with its public address and its raffle shards start counting. Unstaking takes `unbondDays` (at
-   `GET /validators`).
+   (`amount` is in DZY parts: 1 DZY = 100,000,000.) The node sees its license on the chain, checks in, and joins the
+   raffle at the next draw.
 
-6. Keep it running. On Linux, run it as a service (systemd: `Restart=always`). On Windows, a scheduled task at
-   start-up with "restart on failure".
+5. Keep it running. On Linux, run it as a service (systemd: `Restart=always`). On Windows, a scheduled task at
+   start-up with "restart on failure". Moving to a new machine: `node.move` from your wallet, with the new node's request.
 
-## Checking on it
-
-```
-curl https://api.dznye.com/nodes             # this node's check-ins (its address, hours seen today)
-curl https://api.dznye.com/heart             # every validator's power, raffle shards and chance
-curl https://api.dznye.com/validators        # stakes and the current crew
-curl http://localhost:8787/                  # this node's height
-```
-
-Never run two copies with one key, and never restore an old copy of the data folder while the other is still running:
-signing two different blocks at one height is punished.
+Never run two copies of one node's data folder at once, and never restore an old copy while the other is running: two
+blocks on one parent are punished with the whole stake.

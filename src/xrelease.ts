@@ -91,8 +91,65 @@ export async function signSolRelease(dznyeSecret: string, r: Parameters<typeof s
 	return { message: hex(message), sig: hex(new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, key, message))) };
 }
 
-/** this validator's signature (65 bytes, hex) on a release, as the vault checks it */
+/** this validator's signature (65 bytes, hex) on a release, as the vault checks it, with the key worked out from its
+    Dznye secret (the first vaults, DznyeVault.sol, list those keys) */
 export async function signRelease(dznyeSecret: string, r: Parameters<typeof releaseDigest>[0]) {
-	const key = await evmKeyOf(dznyeSecret), { r: rr, s, odd } = signDigest(key, releaseDigest(r));
+	return signReleaseWith(await evmKeyOf(dznyeSecret), r);
+}
+/** the same, with a vault key of its own (RAFFLE-CHAIN.md 4.8): one that is NOT worked out from any account key, so
+    whoever reads it can sign vault payouts, which the second vault (DznyeVault2.sol) limits, and nothing else */
+export function signReleaseWith(key: bigint, r: Parameters<typeof releaseDigest>[0]) {
+	const { r: rr, s, odd } = signDigest(key, releaseDigest(r));
 	return { signer: evmAddressOf(key), sig: '0x' + word(rr) + word(s) + (odd ? '1c' : '1b') };
 }
+/** a vault key given as 64 hex digits (with or without 0x): a valid secp256k1 key, or null */
+export function vaultKeyOf(text: string): bigint | null {
+	const h = text.trim().replace(/^0x/, '');
+	if (!/^[0-9a-fA-F]{64}$/.test(h)) return null;
+	const k = BigInt('0x' + h);
+	return k > 0n && k < SECP_N ? k : null;
+}
+
+/* ---- several signers (the swarm: each licensed node signs with its own vault key) ---- */
+const selector = (sig: string) => hex(keccak256(enc.encode(sig))).slice(0, 8);
+const strTail = (t: Uint8Array) => word(BigInt(t.length)) + hex(t).padEnd(Math.ceil(t.length / 32) * 64, '0');
+/** exactly DznyeVault(2).signersDigest: keccak of abi.encode("dznye-x-signers", chainid, vault, setId, keys, powers), as an
+    Ethereum signed message (what more than two thirds of the vault's current signers sign to change them) */
+export function signersDigest(r: { chainId: number; vault: string; setId: number; keys: string[]; powers: number[] }): Uint8Array {
+	const tag = enc.encode('dznye-x-signers'), n = r.keys.length, keysAt = 192 + 32 + Math.ceil(tag.length / 32) * 32, powersAt = keysAt + 32 + 32 * n;
+	const head = word(192n) + word(BigInt(r.chainId)) + addrWord(r.vault) + word(BigInt(r.setId)) + word(BigInt(keysAt)) + word(BigInt(powersAt));
+	const inner = keccak256(unhex(head + strTail(tag) + word(BigInt(n)) + r.keys.map(addrWord).join('') + word(BigInt(n)) + r.powers.map((p) => word(BigInt(p))).join('')));
+	return keccak256(new Uint8Array([...enc.encode('\x19Ethereum Signed Message:\n32'), ...inner]));
+}
+/** a vault signer's signature on a change of signers */
+export function signSignersWith(key: bigint, r: Parameters<typeof signersDigest>[0]) {
+	const { r: rr, s, odd } = signDigest(key, signersDigest(r));
+	return { signer: evmAddressOf(key), sig: '0x' + word(rr) + word(s) + (odd ? '1c' : '1b') };
+}
+/** abi encoding of bytes[] of 65-byte signatures */
+function sigsArray(sigs: string[]): string {
+	const n = sigs.length, offs = sigs.map((_, i) => word(BigInt(32 * n + 128 * i))).join('');
+	return word(BigInt(n)) + offs + sigs.map((x) => word(65n) + x.replace(/^0x/, '').padEnd(192, '0')).join('');
+}
+/** signatures in the order a vault wants them: ascending by signer address, each signer once */
+export function sortSigs(list: { signer: string; sig: string }[]): { signer: string; sig: string }[] {
+	const seen = new Set<string>(), out: { signer: string; sig: string }[] = [];
+	for (const x of [...list].sort((a, b) => (a.signer.toLowerCase() < b.signer.toLowerCase() ? -1 : 1))) { const k = x.signer.toLowerCase(); if (!seen.has(k)) { seen.add(k); out.push(x); } }
+	return out;
+}
+/** the vault call that pays a payout, with all its signatures (anyone may send it) */
+export function releaseCall(r: { id32: string; token: string; to: string; amount: bigint }, sigs: string[]): string {
+	return '0x' + selector('release(bytes32,address,address,uint256,bytes[])') + r.id32.replace(/^0x/, '').padStart(64, '0') + addrWord(r.token) + addrWord(r.to) + word(r.amount) + word(160n) + sigsArray(sigs);
+}
+/** the vault call that changes its signers, with the signatures of its current ones */
+export function setSignersCall(keys: string[], powers: number[], sigs: string[]): string {
+	const n = keys.length, keysAt = 96, powersAt = keysAt + 32 + 32 * n, sigsAt = powersAt + 32 + 32 * n;
+	return '0x' + selector('setSigners(address[],uint64[],bytes[])') + word(BigInt(keysAt)) + word(BigInt(powersAt)) + word(BigInt(sigsAt)) + word(BigInt(n)) + keys.map(addrWord).join('') + word(BigInt(n)) + powers.map((p) => word(BigInt(p))).join('') + sigsArray(sigs);
+}
+/** decode a vault's signers() answer: (address[] keys, uint64[] powers) */
+export function decodeSigners(data: string): { keys: string[]; powers: number[] } {
+	const h = data.replace(/^0x/, ''), at = (byte: number) => BigInt('0x' + h.slice(byte * 2, byte * 2 + 64));
+	const list = (off: number) => { const n = Number(at(off)); return Array.from({ length: n }, (_, i) => at(off + 32 + 32 * i)); };
+	return { keys: list(Number(at(0))).map((x) => '0x' + x.toString(16).padStart(40, '0')), powers: list(Number(at(32))).map(Number) };
+}
+export const SIGNERS_SELECTOR = selector('signers()'), SETID_SELECTOR = selector('setId()');

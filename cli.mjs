@@ -12,6 +12,10 @@ import { channelMessage, volunteerMessage, contractAddress, genesis, isAddr, POO
 const HELP = `Dznye chain
 
   key new [file]                         make a key (default file: dznye-key.json)
+  vault-key <validator key file>         the vault signing key worked out from a validator's key (what the first
+                                         vaults list), for a node's VAULT_KEY; and its address, to check
+  node keys <account> [file]             keys for a node started by contract (no account key on it): its ticket
+                                         book and hand key, in a settings file (default: dznye-node.env)
   info                                   the chain: name, block, validators
   supply [asset]                         how much exists (DZY by default), and the pools
   balance <address>                      what an account holds
@@ -85,6 +89,41 @@ async function main() {
 		const file = words[2] ?? 'dznye-key.json', key = await newKey();
 		if (!saveKey(file, key)) die(`${file} already exists. Keys are never overwritten.`);
 		return console.log(`Made a key.\n  address: ${key.address}\n  file:    ${resolve(file)}\nKeep the file safe and private. Whoever has it controls the account, and nobody can restore it.`);
+	}
+	if (cmd === 'vault-key') {
+		// for the raffle chain's switch-over: the node that makes blocks has no account key, but the live vaults list the vault key
+		// worked out from it. This prints that key, so the new node can keep paying sell-backs (VAULT_KEY). It moves nothing else.
+		const k = loadKey(sub ?? die('Name the validator key file: vault-key <file>'));
+		const { evmKeyOf } = await import('./src/xrelease.ts'), { evmAddressOf } = await import('./src/evmsign.ts');
+		const key = await evmKeyOf(k.secret);
+		return console.log(`Vault key for ${k.address}
+  address (the vaults list this): ${evmAddressOf(key)}
+  VAULT_KEY (secret: set it only with wrangler secret put VAULT_KEY, never in a file or chat):
+  ${key.toString(16).padStart(64, '0')}`);
+	}
+	if (cmd === 'node' && sub === 'keys') {
+		// the raffle chain (RAFFLE-CHAIN.md 0): everything a node needs, and nothing that owns coins
+		const account = words[2], file = words[3] ?? 'dznye-node.env';
+		if (!isAddr(account)) die('Name the account whose stake this node will run: node keys <account address> [file]');
+		if (existsSync(file)) die(`${file} already exists. Node keys are never overwritten.`);
+		const { randomBytes } = await import('node:crypto'), { TicketBook } = await import('./src/tickets.ts');
+		const nodeSecret = randomBytes(32).toString('hex'), hand = await newKey();
+		console.log('Making the ticket book (about 7 seconds)...');
+		const book = new TicketBook(nodeSecret);
+		writeFileSync(file, `# A Dznye node started by contract. It holds NO account key: these sign blocks and check-ins only.
+# Keep this file on the node's machine only. If it is stolen: node.move from your wallet, and it is dead.
+MAKER_ADDRESS=${account}
+NODE_SECRET=${nodeSecret}
+HAND_ADDRESS=${hand.address}
+HAND_SECRET=${hand.secret}
+`, { flag: 'wx' });
+		return console.log(`Made node keys.
+  settings file: ${resolve(file)}  (start the node with --env ${file})
+
+Now, from your wallet (the account ${account}), sign node.register with:
+${JSON.stringify({ amount: '<DZY to lock, in parts>', days: '<term: 30 to 1825>', root: book.root(0), seed: book.seed, hand: hand.address }, null, 2)}
+
+The node can make blocks once that is on the chain and it has checked in.`);
 	}
 	if (cmd === 'dev-keys') {
 		const r = await devKeys();
