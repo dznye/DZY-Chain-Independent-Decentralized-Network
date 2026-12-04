@@ -524,6 +524,8 @@ export interface State {
 	usedRegKeys?: string[];
 	/** the personal contracts were closed into the shared reserve (the shop, closeContracts) */
 	shop?: 1;
+	/** the founder allocation was made (once): where it went, how much, and at which block */
+	alloc?: { to: string; n: number; at: number };
 	/** the chain's own random value, made from the reveals of the nodes' random chains (tickets.ts): it seeds the raffle */
 	rnd?: Rnd;
 	/** true once staking has taken over choosing the validators from the starting set */
@@ -853,6 +855,29 @@ function shopValue(s: State, coin: string, amount: number, usd: bigint, time: nu
 	const have = ((B(s.x?.pot?.[coin] ?? 0) + B(amount)) * B(price)) / 10n ** B(X_COINS[coin].decimals), total = f.usd + usd;
 	return have * 10_000n > total * B(CAP_BP) && have > CAP_FREE_USD ? 0n : counted;
 }
+/* The founder allocation (4 Dec 2026, the owner: the same share Satoshi held, about 5%): 600,000 DZY in all for the founder
+   account, counting the 8,500 it already holds, so 591,500 DZY move ONCE, at one block, from the unsold pool of the sale to
+   the founder account. Nothing is made: the 12,000,000 stay exact (no key can mint or pay from the treasury: the chain's
+   authority is all zeros). It is published in the README. Two things keep it honest to the people who buy:
+   - it counts as unbacked, like the founder's first 8,500 DZY, so it adds nothing to what the reserve owes;
+   - this account's DZY cannot be sold into the reserve (it can be spent, sent, staked), so the allocation cannot be turned
+     into the dollars buyers paid in. */
+const ALLOC = { to: '6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4', dzy: 591_500 * DZY };
+const ALLOC_FROM: Record<string, number> = { 'dznye-mainnet': 30_300 }; // set 4 Dec 2026 (live height 30,007, the chain waiting for its leader's quota to reset)
+const TEST_ALLOC = new Map<string, { from: number; to?: string; dzy?: number }>();
+/** TEST ONLY: the block a test chain makes the founder allocation at, to whom and how much (null: back to the rule) */
+export function testAllocFrom(chain: string, height: number | null, to?: string, dzy?: number) { if (height === null) TEST_ALLOC.delete(chain); else TEST_ALLOC.set(chain, { from: height, to, dzy }); }
+export const allocFrom = (chain: string) => TEST_ALLOC.get(chain)?.from ?? (Object.hasOwn(ALLOC_FROM, chain) ? ALLOC_FROM[chain] : Infinity);
+/** the account whose DZY may not be sold into the reserve (after the allocation block), or null */
+export const reserveBarred = (s: State, who: string) => !!s.alloc && s.alloc.to === who;
+function allocate(s: State, height: number) {
+	if (!s.sun || s.alloc) return;
+	const t = TEST_ALLOC.get(s.chain), to = t?.to ?? ALLOC.to, n = Math.min(t?.dzy ?? ALLOC.dzy, s.sun.salePot);
+	if (n <= 0) return;
+	s.sun.salePot -= n; add(s, to, NATIVE, n);
+	const x = xOf(s); x.unbacked = (x.unbacked ?? 0) + n;
+	s.alloc = { to, n, at: height };
+}
 /** At the end of block SHOP_FROM, once (the owner: "move the personal contracts to the pool, so no DZY is lost, and close
     them"): every DZY lock ends and its DZY go back to their owner, free; every coin still locked in a buyer's name (from before
     the shared reserve) joins the reserve, and its owner keeps the DZY it bought (sold back to the reserve at the chain's price,
@@ -1097,11 +1122,12 @@ function poolPlan(s: State, give: string, want: string, amount: number): { out: 
       deposit would);
     - DZY → vault coin: the pot buys DZY at the floor, never above it (as x.floor), and the DZY go back to the sale.
     People's offers between those two prices are always better, so a swap uses them first. */
-function xLeg(s: State, give: string, want: string, amount: number, time: number): { out: number; run: (who: string, height: number, time: number) => void } | null {
+function xLeg(s: State, give: string, want: string, amount: number, time: number, who?: string): { out: number; run: (who: string, height: number, time: number) => void } | null {
 	if (!exchangeOn(s, s.height + 1)) return null;
 	const u = s.sun!;
 	const side = isXClaim(s, give) && want === NATIVE ? give.slice(1) : give === NATIVE && isXClaim(s, want) ? want.slice(1) : null;
 	if (side !== null && !shopCoin(s, side)) return null; // the shop list: DZY is bought and sold against its coins only
+	if (give === NATIVE && who !== undefined && reserveBarred(s, who)) return null; // the founder allocation: not for sale into the reserve
 	if (isXClaim(s, give) && want === NATIVE) {
 		const coin = give.slice(1), price = xPrice(s, coin, time);
 		if (price === null || u.salePot <= 0 || retiredOf(s, coin)) return null; // (a retired coin buys no DZY)
@@ -1147,8 +1173,8 @@ function xLeg(s: State, give: string, want: string, amount: number, time: number
 	return null;
 }
 /** the better of the pool and the exchange's own side for `amount`, or null */
-function bestLeg(s: State, give: string, want: string, amount: number, time: number) {
-	const p = poolPlan(s, give, want, amount), x = xLeg(s, give, want, amount, time);
+function bestLeg(s: State, give: string, want: string, amount: number, time: number, who?: string) {
+	const p = poolPlan(s, give, want, amount), x = xLeg(s, give, want, amount, time, who);
 	return p && x ? (x.out > p.out ? x : p) : p ?? x;
 }
 /** The best way to swap `amount` of `give` for `want` now: offers cheapest first, each while it beats the pool (and, for
@@ -1162,10 +1188,10 @@ export function swapPlan(s: State, who: string, give: string, want: string, amou
 		const o = s.offers[k], f = partFill(o, left);
 		if (!f) break;
 		const gets = fillGets(s, o, f.take);
-		if ((bestLeg(s, give, want, f.pay, time)?.out ?? 0) > gets) break; // the pool (or the sale, or the floor) gives more for this part: it takes the rest
+		if ((bestLeg(s, give, want, f.pay, time, who)?.out ?? 0) > gets) break; // the pool (or the sale, or the floor) gives more for this part: it takes the rest
 		fills.push({ key: k, ...f }); left -= f.pay; out += gets;
 	}
-	const pool = left > 0 ? bestLeg(s, give, want, left, time) : null;
+	const pool = left > 0 ? bestLeg(s, give, want, left, time, who) : null;
 	if (pool) out += pool.out;
 	return { fills, pool, out, spent: pool ? amount : amount - left };
 }
@@ -1904,6 +1930,7 @@ const HANDLERS: Record<string, Handler> = {
 	    Dznye (take it out with x.sell). The DZY go back to the sale, so the floor never falls from it. */
 	'x.floor'(s, from, d, _id, time) {
 		if (!exchangeOn(s)) fail('the exchange is not open on this chain');
+		if (reserveBarred(s, from)) fail('this account\'s DZY are not for sale into the reserve (the founder allocation): spend, send or stake them');
 		const coin = xCoinOf(s, d.coin), dzy = amountOf(d.dzy), potHas = s.x?.pot?.[coin] ?? 0;
 		if (!shopCoin(s, coin)) fail('this coin is not on the shop list now');
 		if (!potHas) fail(`there is no ${coin} in the pot`);
@@ -4176,6 +4203,7 @@ export function powers(s: State): Record<string, number> {
     `round` is the round in which the block was made: the validators whose turn it was in rounds 0..round-1 did not
     propose (offline, or too slow). If the round is very high the whole network was stuck, and nobody is blamed. */
 export function endBlock(s: State, height: number, round: number, proposer: string, time: number) {
+	if (height === allocFrom(s.chain)) allocate(s, height); // the founder allocation, once
 	if (height === shopFrom(s.chain)) closeContracts(s); // the shop: the personal contracts close, once
 	const vs = s.validators, n = vs.length;
 	if (crewOn(s, height)) { // checkers: the block before this one joins the recent hashes (this one's own hash is `last` once it is made)
