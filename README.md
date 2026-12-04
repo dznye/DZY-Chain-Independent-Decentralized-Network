@@ -50,7 +50,7 @@ you value out, and those DZY wait to be bought again.
   converted first, in your own wallet, into a coin on the list.
 - **Coins that can fall** count 1% under their price, and one such coin may be at most 40% of the reserve, so a crash in one
   coin cannot drain the others.
-- **Founder allocation.** The founder account holds 600,000 DZY (5% of the 12,000,000), set aside before launch: the 8,500 it
+- **Founder allocation.** The founder account (`@dzy`) holds 600,000 DZY (5% of the 12,000,000), set aside before launch: the 8,500 it
   bought, plus 591,500 moved once, at block 30,300, from the unsold pool of the sale. Nothing is made (nobody can mint or pay
   from the treasury), and this account's DZY cannot be sold into the reserve, so it cannot take the dollars buyers pay in. It is
   one account, public on the chain: `6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4`.
