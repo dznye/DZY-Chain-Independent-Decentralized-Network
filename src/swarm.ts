@@ -37,7 +37,7 @@ export interface SwarmIO {
 	/** two different blocks by one node on the same parent: the host sends ticket.evidence */
 	report?(a: Block, b: Block): void;
 }
-export interface SwarmOptions { depth?: number; heartbeatMs?: number; idleMs?: number; maxRank?: number; poolMax?: number }
+export interface SwarmOptions { depth?: number; heartbeatMs?: number; idleMs?: number; maxRank?: number; poolMax?: number; backupWaitMs?: number }
 
 const copy = (s: State): State => { const c = JSON.parse(JSON.stringify(s)) as State; seal(c); return c; };
 
@@ -46,7 +46,9 @@ export class Swarm {
 	private readonly io: SwarmIO;
 	private me: { address: string; book: TicketBook } | null;
 	private readonly chain: string;
-	private readonly heartbeatMs: number; private readonly idleMs: number; private readonly maxRank: number; private readonly poolMax: number;
+	private readonly heartbeatMs: number; private readonly idleMs: number; private readonly maxRank: number; private readonly poolMax: number; private readonly backupWaitMs: number;
+	private prunedAt = 0;
+	private workSeen: { parent: string; at: number } | null = null; // when this node first saw transactions waiting on this tip
 	private readonly pool = new Map<string, Tx>(); // waiting transactions, by sender:nonce
 	private readonly held = new Map<string, Block[]>(); // blocks waiting for their parent, by the parent's hash
 	private readonly seen = new Set<string>(); // blocks already handled (by hash)
@@ -59,7 +61,7 @@ export class Swarm {
 	constructor(base: State, io: SwarmIO, me?: { address: string; book: TicketBook } | null, o: SwarmOptions = {}) {
 		this.forks = new Forks(base, o.depth ?? RULES.finalDepth);
 		this.io = io; this.me = me ?? null; this.chain = base.chain;
-		this.heartbeatMs = o.heartbeatMs ?? 2_000; this.idleMs = o.idleMs ?? 60_000; this.maxRank = o.maxRank ?? 8; this.poolMax = o.poolMax ?? 5_000;
+		this.heartbeatMs = o.heartbeatMs ?? 2_000; this.idleMs = o.idleMs ?? 60_000; this.maxRank = o.maxRank ?? 8; this.poolMax = o.poolMax ?? 5_000; this.backupWaitMs = o.backupWaitMs ?? 0; // off unless asked (standby.test.mjs asks for 5 s): proven in simulation, not yet on real nodes
 	}
 	/** the state at the best branch's tip (do not change it: ask stateNow() for a copy to change) */
 	best(): State { const h = this.forks.best().hash; if (this.cache?.hash !== h) this.cache = { hash: h, state: this.forks.stateOf(h)! }; return this.cache.state; }
@@ -117,6 +119,8 @@ export class Swarm {
 		// it must fit after this sender's earlier waiting ones, on the best branch as it is now
 		const s = this.stateNow(), mine = [...this.pool.values()].filter((t) => t.from === tx.from && t.nonce < tx.nonce && t.nonce > nonceOf(s, t.from)).sort((a, b) => a.nonce - b.nonce);
 		try { for (const t of mine) await applyTx(s, t, Math.max(this.io.now(), s.time), s.validators[0] ?? ''); await applyTx(s, tx, Math.max(this.io.now(), s.time), s.validators[0] ?? ''); } catch (e) {
+			// one of this sender's waiting transactions may be stuck for good (it blocks every later one): drop it, and say so
+			if (mine.length && !/nonce must be/.test((e as Error).message) && (await this.prune()) > 0 && !from) throw new Error('an earlier transaction of yours was stuck and has been dropped: ask for your next nonce again and send this once more');
 			// a later one of the sender's, arrived before an earlier one (they travel by different paths): it waits for it here (up to
 			// 64 ahead; a block takes only what fits, in order). Anything else wrong is refused
 			const need = /nonce must be (\d+)/.exec((e as Error).message), gap = need ? tx.nonce - Number(need[1]) : 0;
@@ -125,6 +129,26 @@ export class Swarm {
 		this.pool.set(key, tx);
 		for (const p of this.io.peers()) if (p !== from) this.io.send(p, { kind: 'tx', tx });
 		return key;
+	}
+	/** A waiting transaction that can never be applied (two nodes both posted the same duty, such as Bitcoin headers: the one
+	    that lost can never go in) would block every later transaction of its sender for ever, since nonces go in order. Drop
+	    those: walk each sender's waiting ones from the best branch's nonce, and drop the first that fails for any reason but a
+	    nonce gap (and the ones after it, which depended on it). Returns how many were dropped. */
+	async prune(): Promise<number> {
+		const s = this.stateNow(), by = new Map<string, Tx[]>();
+		for (const t of this.pool.values()) if (t.nonce > nonceOf(s, t.from)) (by.get(t.from) ?? by.set(t.from, []).get(t.from)!).push(t);
+		let dropped = 0;
+		for (const [, list] of by) {
+			list.sort((a, b) => a.nonce - b.nonce);
+			for (let i = 0; i < list.length; i++) {
+				try { await applyTx(s, list[i], Math.max(this.io.now(), s.time), s.validators[0] ?? ''); } catch (e) {
+					if (/nonce must be/.test((e as Error).message)) break; // waiting for an earlier one: leave it
+					for (const t of list.slice(i)) { this.pool.delete(t.from + ':' + t.nonce); dropped++; }
+					break;
+				}
+			}
+		}
+		return dropped;
 	}
 	/** drop what the best branch already holds */
 	/** A transaction waits here until it is FINAL, not merely in a block: the block holding it may lose to a better branch that
@@ -135,6 +159,7 @@ export class Swarm {
 
 	/** A licensed node's turn: make the next block when it is drawn for it and its rank's wait is over. Returns the block made. */
 	async tick(): Promise<Block | null> {
+		if (this.pool.size && this.io.now() - this.prunedAt > 15_000) { this.prunedAt = this.io.now(); await this.prune(); }
 		if (!this.me) return null;
 		const s = this.best(), h = s.height + 1, now = this.io.now(), me = this.me.address;
 		if (!raffleOn(s, h) || !regLive(s, me)) return null;
@@ -149,6 +174,16 @@ export class Swarm {
 		if (!pending && !(unsettled && now - s.time >= this.heartbeatMs) && now - s.time < this.idleMs) return null;
 		let rank = -1; for (let r = 0; r <= this.maxRank; r++) if (proposerFor(s, h, r) === me) { rank = r; break; }
 		if (rank < 0 || now < s.time + rank * RULES.rankWaitMs + (rank === 0 && !pending ? this.heartbeatMs : 0)) return null;
+		/* A backup gives the makers before it their time from the moment there was a reason to make this block (transactions
+		   it saw waiting, a block to settle, the chain resting long enough), not from the last block's time: on a resting chain
+		   that is long past, and a backup that heard of a payment first would make the block before the first maker had even
+		   heard of it (and the first maker would be counted as having missed its turn). Its own courtesy: the rules only ask
+		   for rankWaitMs x rank after the last block. */
+		if (pending && this.workSeen?.parent !== parent) this.workSeen = { parent, at: now };
+		if (rank > 0) {
+			const reason = pending ? this.workSeen!.at : unsettled ? s.time + this.heartbeatMs : s.time + this.idleMs;
+			if (now < reason + rank * this.backupWaitMs) return null;
+		}
 		const work = copy(s), txs = choose(this.open(s).sort((a, b) => (a.from === b.from ? a.nonce - b.nonce : 0)), maxTx(work), roomOf(work));
 		let block: Block;
 		try { block = (await produceBlock(work, txs, Math.max(now, s.time), { address: me, secret: '' }, rank, true, this.me.book)).block; } catch (e) {

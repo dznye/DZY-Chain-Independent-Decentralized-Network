@@ -116,4 +116,17 @@ await test('A node that signs two blocks on one parent is caught: the others rep
 	return 'every honest node reported it; the proof is accepted by the rules';
 });
 
+await test('A waiting transaction that can never apply (a duty two nodes both posted) is dropped, and does not block later ones from the same sender', async () => {
+	const { base, secrets } = await network(), net = simulate(base, secrets, 53), n = net.nodes[0].swarm; let nonce = L.nonceOf(base, U.address);
+	await net.step(5_000);
+	const s = n.stateNow(), bad = await L.signTx(U.secret, { chain: base.chain, from: U.address, nonce: L.nonceOf(s, U.address) + 1, type: 'transfer', data: { asset: 'DZY', to: A.address, amount: dzy(50_000) } });
+	n.pool.set(bad.from + ':' + bad.nonce, bad); // a waiting transaction that can never apply (as if taken when it still could)
+	const later = await L.signTx(U.secret, { chain: base.chain, from: U.address, nonce: bad.nonce + 1, type: 'transfer', data: { asset: 'DZY', to: A.address, amount: dzy(1) } });
+	await assert.rejects(() => n.onTx(later), /stuck|nonce|enough/);
+	assert.equal(n.pool.has(bad.from + ':' + bad.nonce), false, 'the stuck transaction is still waiting');
+	const again = await L.signTx(U.secret, { chain: base.chain, from: U.address, nonce: bad.nonce, type: 'transfer', data: { asset: 'DZY', to: A.address, amount: dzy(1) } });
+	assert.ok(await n.onTx(again), 'the sender cannot send after the stuck one was dropped');
+	return 'the stuck transaction was dropped; the next one from the sender is accepted';
+});
+
 console.log(`\n${pass} passed, ${failed} failed`); if (failed) process.exitCode = 1;
