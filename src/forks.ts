@@ -102,6 +102,8 @@ export class Forks {
 		const f = this.at.get(h)!; f.parent = null; f.block = null; // the final block is the new base
 		return done;
 	}
+	/** every block held above the final one, on every branch, lowest first (so each one's parent comes before it) */
+	pending(): Block[] { return [...this.at.values()].filter((e) => e.block).sort((a, b) => a.height - b.height).map((e) => e.block!); }
 	/** a block this node holds (not yet final), by its hash */
 	blockOf(hash: string): Block | null { return this.at.get(hash)?.block ?? null; }
 }

@@ -108,7 +108,7 @@ export async function makeBlock(state: State, txs: Tx[], time: number, proposer:
 export async function together(txs: readonly Tx[]): Promise<void> {
 	const evm = txs.filter((tx) => tx?.type === 'evm.run').map((tx) => tx.data?.raw);
 	if (evm.length) await decodeTogether(evm);
-	await Promise.all(txs.map(async (tx) => { try { if (tx && typeof tx === 'object' && typeof tx.sig === 'string') await verify((tx.signer ?? tx.from) as string, txMessage(tx), tx.sig); } catch { /* applyTx says why */ } }));
+	await Promise.all(txs.map(async (tx) => { try { if (tx && typeof tx === 'object' && typeof tx.sig === 'string') await verify((tx.signer ?? tx.key ?? tx.from) as string, txMessage(tx), tx.sig); } catch { /* applyTx says why */ } }));
 }
 
 /** Check everything about a block except who signed it. Returns the state after it, or throws with the reason.

@@ -113,7 +113,7 @@ function sourceOf(where) {
 const SEAL = { seal: fingerprint().seal, sealed: sealed()?.seal ?? null };
 const pool = decoderPool(); lendDecoder((raws, chainId) => pool.decode(raws, chainId));
 await lendSha256((s) => createHash('sha256').update(s, 'utf8').digest('hex'));
-export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1', sun, chain, authority, blockMs, blockBytes = 8_000_000, blobMb = 0, blobRefuse = null, follow, followMs = 2000, validators, validator, maker, swarmMode = false, vaultKey, checker, peers = [], timeouts, fee, snapshotEvery, snapshotFrom, trust, genesisFile, haltHeight, publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth, watchMs = 5000, mediaFrom = 'https://wallet.dznye.com', mediaMs = 10 * 60_000 } = {}) {
+export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1', sun, chain, authority, blockMs, blockBytes = 8_000_000, blobMb = 0, blobRefuse = null, follow, followMs = 2000, validators, validator, maker, swarmMode = false, vaultKey, checker, peers = [], timeouts, fee, snapshotEvery, snapshotFrom, trust, genesisFile, haltHeight, publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth, watchMs = 5000, rest = null, swarmTickMs, swarmIdleMs, mediaFrom = 'https://wallet.dznye.com', mediaMs = 10 * 60_000 } = {}) {
 	const sources = String(follow ?? '').split(',').map((s) => s.trim()).filter(Boolean).map(sourceOf);
 	const firstNode = sources.find((s) => !s.archive)?.where;
 	if (genesisFile) { // one file every operator of a chain shares: the chain is exactly this, or the node does not start
@@ -150,6 +150,9 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 		if (!pinned) setMeta('follows', JSON.stringify({ chain, authority, validators, fee }));
 	}
 	let timer = null, timerAt = 0, loop = null, stopped = false;
+	// a home node nobody asks need not keep asking the live node: `asked` is when someone last used this node's address,
+	// `wakeNow` (set by the follow loop) copies at once when someone comes back to a node that was resting
+	let asked = 0, wakeNow = null;
 	const timers = new Set(), inFlight = new Map();
 	const net = { // how this validator reaches the others
 		peers: peers.map((p) => p.replace(/\/+$/, '')),
@@ -176,7 +179,7 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 		if (!trust) { db.close(); throw new Error('Starting from a snapshot needs the hash of its block to trust (TRUST_HASH)'); }
 		try { snapshot = { ...(await getJson(snapshotFrom)('/snapshot')), trust }; } catch (e) { db.close(); throw new Error('Could not fetch the snapshot: ' + e.message); }
 	}
-	const core = new NodeCore({ sun, chain, authority, blockMs, blockBytes, leader: firstNode, validators, validator, ...(maker ? { maker } : {}), ...(swarmMode ? { swarm: true, swarmPeers: peers.map((p) => p.replace(/\/+$/, '')) } : {}), ...(vaultKey !== undefined && !follow ? { vaultKey } : {}), checker: follow ? checker : undefined, timeouts, fee, snapshotEvery, snapshot, haltHeight, selfUrl: publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth }, store, wake, net);
+	const core = new NodeCore({ sun, chain, authority, blockMs, blockBytes, leader: firstNode, validators, validator, ...(maker ? { maker } : {}), ...(swarmMode ? { swarm: true, swarmPeers: peers.map((p) => p.replace(/\/+$/, '')), ...(swarmTickMs ? { swarmTickMs } : {}), ...(swarmIdleMs ? { swarmIdleMs } : {}) } : {}), ...(vaultKey !== undefined && !follow ? { vaultKey } : {}), checker: follow ? checker : undefined, timeouts, fee, snapshotEvery, snapshot, haltHeight, selfUrl: publicUrl, operator, allowLocalPeers, solana, solanaRpc, evm, evmRpc, btc, btcRpc, btcTestFloor, priceRead, xFinalDepth }, store, wake, net);
 	await core.start();
 	if (core.broken) { db.close(); throw new Error(core.broken); }
 
@@ -202,6 +205,7 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 	};
 	const keepAlive = setInterval(() => { for (const res of listeners) { try { res.write(': still here\n\n'); } catch { listeners.delete(res); } } }, 50_000); keepAlive.unref?.();
 	const server = createServer(async (req, res) => {
+		asked = Date.now(); wakeNow?.();
 		try {
 			if (req.method === 'GET' && req.url === '/seal') { res.writeHead(200, HEADERS).end(JSON.stringify({ ...SEAL })); return; } // which rules this node runs (launch/seal.mjs)
 			if (req.url?.startsWith('/blob/') && (req.method === 'GET' || req.method === 'POST')) {
@@ -279,9 +283,17 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 		return added;
 	}
 	if (follow && followMs > 0 && !swarmMode) { // (a swarm node catches up from its peers by itself)
+		/* rest (home nodes, runner.mjs turns it on): nobody used this node for `after` (10 minutes) → a copy every `every`
+		   (5 minutes) instead of every followMs; the live node says this node's chain is not its chain (core.alert) → every
+		   `stuck` (15 minutes), as asking more often changes nothing. Someone using the node again wakes it at once. */
+		const resting = !!rest && LIGHT, IDLE_AFTER = rest?.after ?? 10 * 60_000, IDLE_MS = rest?.every ?? 5 * 60_000, STUCK_MS = rest?.stuck ?? 15 * 60_000;
+		let busy = false, nextAt = 0;
+		if (resting) wakeNow = () => { if (!busy && !stopped && nextAt - Date.now() > followMs) { clearTimeout(loop); nextAt = 0; loop = setTimeout(again, 0); } };
 		const again = async () => {
 			if (stopped) return;
-			try { await sync(); } catch { /* the leader is unreachable: keep what we have and try again */ }
+			busy = true;
+			let added = 0;
+			try { added = await sync(); } catch { /* the leader is unreachable: keep what we have and try again */ }
 			if (core.alert) console.error('ALERT:', core.alert);
 			// a checker: a few times an hour, the block it checked, sent to the first live node it follows
 			try {
@@ -292,7 +304,11 @@ export async function startNode({ dataDir = null, port = 8787, host = '127.0.0.1
 				}
 			} catch (e) { console.error('Check-in not sent:', e.message); }
 			// a block comes about once a minute when nothing happens: a follower that has the newest waits for the next one
-			const since = Date.now() - core.state.time, wait = LIGHT && round > 5 && since >= 0 && since < 50_000 ? Math.max(followMs, 58_000 - since + Math.random() * 8_000) : followMs;
+			const since = Date.now() - core.state.time;
+			let wait = LIGHT && round > 5 && since >= 0 && since < 50_000 ? Math.max(followMs, 58_000 - since + Math.random() * 8_000) : followMs;
+			if (resting && core.alert) wait = STUCK_MS;
+			else if (resting && added < 50 && Date.now() - asked > IDLE_AFTER) wait = Math.max(wait, IDLE_MS);
+			busy = false; nextAt = Date.now() + wait;
 			if (!stopped) loop = setTimeout(again, wait);
 		};
 		again();

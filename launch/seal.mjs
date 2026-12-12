@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-export const SEALED = ['src/crypto.ts', 'src/btc.ts', 'src/secp.ts', 'src/evm.ts', 'src/contracts.ts', 'src/ledger.ts', 'src/sun.ts', 'src/layer.ts', 'src/root.ts', 'src/block.ts', 'src/consensus.ts', 'src/heart.ts', 'src/zones.ts', 'src/blobs.ts', 'src/evmcore.ts', 'src/curves.ts', 'src/wots.ts', 'src/tickets.ts', 'src/forks.ts', 'src/swarm.ts', 'src/work.ts', 'src/evmledger.ts', 'v2/rules.mjs', 'v2/sale.mjs', 'launch/dznye-mainnet.genesis.json'];
+export const SEALED = ['src/crypto.ts', 'src/btc.ts', 'src/secp.ts', 'src/evm.ts', 'src/contracts.ts', 'src/ledger.ts', 'src/sun.ts', 'src/layer.ts', 'src/root.ts', 'src/block.ts', 'src/consensus.ts', 'src/heart.ts', 'src/zones.ts', 'src/blobs.ts', 'src/evmcore.ts', 'src/curves.ts', 'src/wots.ts', 'src/tickets.ts', 'src/forks.ts', 'src/swarm.ts', 'src/work.ts', 'src/evmledger.ts', 'v2/rules.mjs', 'v2/sale.mjs', 'launch/dzy-mainnet.genesis.json'];
 const here = (f) => new URL('../' + f, import.meta.url), file = here('launch/SEAL.json');
 export function fingerprint() {
 	const files = Object.fromEntries(SEALED.map((f) => [f, createHash('sha256').update(readFileSync(here(f), 'utf8').replace(/\r\n/g, '\n')).digest('hex')])); // the same whatever a computer does with line ends

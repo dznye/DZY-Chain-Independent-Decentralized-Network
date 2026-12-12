@@ -5,7 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { newKey, sign } from './src/crypto.ts';
+import { newKey, newLine, sign } from './src/crypto.ts';
 import { Client, fromParts, toParts } from './src/client.ts';
 import { channelMessage, volunteerMessage, contractAddress, genesis, isAddr, POOLS, RULES } from './src/ledger.ts';
 
@@ -59,7 +59,7 @@ const words = args.filter((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1
 class Stop extends Error {}
 const die = (m) => { throw new Stop(m); };
 const need = (name) => { const v = flag(name); if (v === undefined || v === true) die(`Missing --${name}`); return String(v); };
-const loadKey = (file) => { try { const k = JSON.parse(readFileSync(file, 'utf8')); if (!k.address || !k.secret) throw 0; return k; } catch { die(`Cannot read a key from ${file}`); } };
+const loadKey = (file) => { try { const k = JSON.parse(readFileSync(file, 'utf8')); if (!k.address || !(k.secret || k.line)) throw 0; return k; } catch { die(`Cannot read a key from ${file}`); } };
 export function saveKey(file, key) {
 	if (existsSync(file)) return false;
 	mkdirSync(dirname(resolve(file)), { recursive: true });
@@ -86,7 +86,8 @@ async function main() {
 	const [cmd, sub] = words;
 	if (!cmd || cmd === 'help' || flag('help')) return console.log(HELP);
 	if (cmd === 'key' && sub === 'new') {
-		const file = words[2] ?? 'dznye-key.json', key = await newKey();
+		// --hidden: a key line for a chain with hidden keys (dzy-mainnet): the chain keeps only the next key's fingerprint
+		const file = words[2] ?? 'dznye-key.json', key = flag('hidden') ? await newLine() : await newKey();
 		if (!saveKey(file, key)) die(`${file} already exists. Keys are never overwritten.`);
 		return console.log(`Made a key.\n  address: ${key.address}\n  file:    ${resolve(file)}\nKeep the file safe and private. Whoever has it controls the account, and nobody can restore it.`);
 	}

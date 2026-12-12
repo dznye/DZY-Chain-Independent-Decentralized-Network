@@ -3,7 +3,7 @@ import { canon, isAddrHex, sha256 } from './crypto.ts';
 import { BP, DAY, DECIMALS, IDX, RULES as R, SUB, SUPPLY as SUPPLY_B, TICK, YEAR, bufferFor, feeNext, moneyGrowthBp, nextFloor, nextRate, policyTarget, seatWeight, ticketsFor, useGapBp, wageSub } from '../v2/rules.mjs';
 // @ts-ignore
 import { saleCost, salePrice, saleUnitsFor } from '../v2/sale.mjs';
-import { creditCoin, crewOn, shopOn, exchangeOn, powers, RULES as LEDGER, weightOf, type State } from './ledger.ts';
+import { creditCoin, crewOn, shopOn, exchangeOn, powers, regOf, RULES as LEDGER, weightOf, type State } from './ledger.ts';
 import { dayOf, feeFloor, fullness, heartHeld, leastWorking, mayVouch, vouched, payMakers, priceMinute, share, sizeAfter, splitCarry, spotPrice, stakeTime } from './heart.ts';
 import { keysOf, peek } from './layer.ts';
 import { checkHeader } from './btc.ts';
@@ -51,6 +51,7 @@ export interface SunState {
 	feePot: number; valPool: number; valOwed: string; roundPot: number; W: number; N: number;
 	holdPool: number; holdOwed: string; holdIdx: string; HW: number;
 	welcome: { budget: number; sub: string }; backstop: { budget: number; sub: string };
+	backing?: GenesisBacking; // promised at genesis, not reserve (see GenesisBacking)
 	locks: Record<string, LockAcct>; deposits: Record<string, Deposit>;
 	events: Record<string, SunEvent[]>; rounds: Record<string, Round>;
 	btc?: BtcTip; // the newest Bitcoin headers anyone has posted (sun.btc): the raffle's randomness
@@ -187,7 +188,11 @@ function addLock(s: State, a: string, id: string, amt: number, years: number, w:
 }
 
 /* ---------- genesis ---------- */
-export interface SunGenesis { chain: string; time: number; validators: string[]; seedWait?: number; sales: GenesisSale[] }
+/** a backing promised at genesis, in dollars: written into the first block for good (its hash covers it), shown to
+    everyone, and NOT counted as reserve: the reserve counts only money that has arrived. `dzy`: the DZY it stands behind
+    (shards), so usd / dzy is a floor: the moving price never starts below it (heart.ts startHeart). `by`: who; `note`: terms */
+export interface GenesisBacking { usd: number; dzy: number; by: string; note: string }
+export interface SunGenesis { chain: string; time: number; validators: string[]; seedWait?: number; sales: GenesisSale[]; backing?: GenesisBacking }
 const NOBODY = '0'.repeat(64); // an address no key can sign for: DZY's "issuer", so nobody can ever issue any
 /** The first state of a chain with the Sun. `sales` are the purchases made before the chain existed, each with its
     public proof: they come out of the sale like any later purchase, never under the opening price, and may start
@@ -229,6 +234,14 @@ export async function sunGenesis(g: SunGenesis): Promise<State> {
 			addLock(s, sale.to, `g${i + 1}`, sale.units, years, w);
 		}
 		u.sales.push({ to: sale.to, units: sale.units, paid: sale.paid, proof: sale.proof, ...(years === undefined ? {} : { lockYears: years }) });
+	}
+	if (g.backing !== undefined) {
+		const b = g.backing;
+		if (!b || !Number.isSafeInteger(b.usd) || b.usd <= 0 || b.usd > 1e12) fail('backing: whole dollars, more than 0');
+		if (!Number.isSafeInteger(b.dzy) || b.dzy <= 0 || b.dzy > SUN_SUPPLY) fail('backing: the DZY it stands behind (shards, more than 0)');
+		if (typeof b.by !== 'string' || !b.by.trim() || b.by.length > 80) fail('backing: who backs it (up to 80 characters)');
+		if (typeof b.note !== 'string' || !b.note.trim() || b.note.length > 200) fail('backing: its terms (up to 200 characters)');
+		u.backing = { usd: b.usd, dzy: b.dzy, by: b.by, note: b.note };
 	}
 	s.last = await sha256('dznye-genesis:' + canon(s));
 	return s;
@@ -592,7 +605,10 @@ function payHeart(s: State, busy: string[], work: Record<string, number>, least:
 }
 /** Pay a validator `amount` and share it with its backers, automatically: it keeps its commission (10% unless it set
     its own), and the rest is split by stake: its own share to it, each backer's share straight to the backer. */
-function payOut(s: State, v: string, amount: number, give: (who: string, n: number) => void = (who, n) => receive(s, who, n)) {
+export function payOut(s: State, v: string, amount: number, give: (who: string, n: number) => void = (who, n) => receive(s, who, n)) {
+	// the node's sponsor (who helped start it) takes its share first, for the node's first sponsorDays (spreading the swarm pays)
+	const r = regOf(s, v);
+	if (r?.by && s.sun && s.sun.minute < r.at + LEDGER.sponsorDays * 1440) { const cut = N(B(amount) * B(LEDGER.sponsorBp) / 10_000n); if (cut > 0) { give(r.by, cut); amount -= cut; } }
 	const st = s.stakes && own(s.stakes, v) ? s.stakes[v] : null, backers = s.delegations && own(s.delegations, v) ? s.delegations[v] : null;
 	const names = backers ? Object.keys(backers).sort() : [], D = names.reduce((n, k) => n + backers![k], 0), P = (st?.bond ?? 0) + D;
 	if (!D || !P) { give(v, amount); return; }
@@ -739,7 +755,7 @@ async function tick(s: State, asleep = false) { // asleep: a minute run later, b
      as every standstill did before.
    The live chain sleeps from block 28,363 (set 3 Dec 2026, live height 28,353): every node runs this code before it. */
 export const SLEEP = { idleMinutes: 5, maxCatchUp: 15 } as const;
-const SLEEP_FROM: Record<string, number> = { 'dznye-mainnet': 28_363 };
+const SLEEP_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 28_363 };
 const TEST_SLEEP = new Map<string, number>();
 /** TEST ONLY: the block sleeping starts at on a test chain (null: back to the rule) */
 export function testSleepFrom(chain: string, from: number | null) { if (from === null) TEST_SLEEP.delete(chain); else TEST_SLEEP.set(chain, from); }

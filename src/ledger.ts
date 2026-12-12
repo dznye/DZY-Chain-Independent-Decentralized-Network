@@ -2,7 +2,8 @@ import { rootCacheFor, stateRootOf } from './root.ts';
 import { wotsRoot } from './wots.ts';
 import { foldIn, revealFits, setUp, ticketMessage, type Rnd } from './tickets.ts';
 import { emptyOf, keysOf, peek } from './layer.ts';
-import { canon, fromSolana, merkleRoot, sha256, sha256Bytes, sign, toBase58, verify } from './crypto.ts';
+import { canon, fromSolana, keyPrint, lineKey, merkleRoot, sha256, sha256Bytes, sign, toBase58, verify } from './crypto.ts';
+export { keyPrint };
 import { personalSigner } from './secp.ts';
 import { btcAddress, btcMessageSigners, BTC_FLOOR, checkHeader, merkleRootOf, opReturnData, parseTx, sha256 as btcSha256 } from './btc.ts';
 import { checkCall, checkProgram, ContractFailure, LIMITS, run, type Program, type Value, type World } from './contracts.ts';
@@ -114,6 +115,9 @@ export const RULES = {
 	/* the raffle chain (RAFFLE-CHAIN.md 0): a node is started by its owner's account with a stake held for a fixed term,
 	   between regMinDays and regMaxDays */
 	regMinDays: 30, regMaxDays: 5 * 365,
+	/* spreading the swarm pays: whoever helps start a new node (an account running a node itself, named `by` in node.register)
+	   earns sponsorBp of that node's pay for its first sponsorDays, taken from the new node's pay (nothing is printed for it) */
+	sponsorBp: 1000, sponsorDays: 365,
 	/* blocks under those rules need no votes (the maker's ticket is its signature; forks.ts picks the best chain). The maker drawn
 	   at rank r for a height may make it only rankWaitMs x r after the block before: the first drawn goes first, and a backup
 	   only when those before it have had their time. A block is final when finalDepth blocks stand on it. */
@@ -278,7 +282,7 @@ export function streamView(s: State, id: string, time: number = s.time) {
    `signer` says which one did, when it was not the first.
    `payer` (optional) is another account that pays this transaction's fee: an app covering its users, so they never
    need to hold DZY. The sender names the payer inside what it signs, and the payer signs too (`payerSig`). */
-export interface Tx { chain: string; from: string; nonce: number; type: string; data: Record<string, unknown>; sig: string; /** the last rules: more than the fee, to go first when blocks are full; and the most fee it may cost (above it, it waits) */ tip?: number; max?: number; signer?: string; payer?: string; payerSig?: string; cosigs?: { key: string; sig: string }[]; side?: string } // side: a file part's bytes, beside the transaction (blobs.ts): not signed, not in the block's fingerprint; matched by the file's own
+export interface Tx { chain: string; from: string; nonce: number; type: string; data: Record<string, unknown>; sig: string; /** the last rules: more than the fee, to go first when blocks are full; and the most fee it may cost (above it, it waits) */ tip?: number; max?: number; signer?: string; payer?: string; payerSig?: string; /** hidden keys (hkOn): the key that signs, shown once, and the fingerprint of the next one; the same for the fee payer */ key?: string; next?: string; payerKey?: string; payerNext?: string; cosigs?: { key: string; sig: string }[]; side?: string } // side: a file part's bytes, beside the transaction (blobs.ts): not signed, not in the block's fingerprint; matched by the file's own
 export interface Account {
 	nonce: number;
 	bal: Record<string, number>;
@@ -298,6 +302,12 @@ export interface Account {
 	/** several keys must agree: every transaction from this account needs `need` signatures from `keys` (its own
 	    signature counts if its key is in the list; the others come as `cosigs`). Agent keys keep their own limits. */
 	multi?: { keys: string[]; need: number };
+	/** hidden keys (hkOn): the fingerprint of the key that signs next, and how many keys signed before it (absent: the address
+	    itself is the first key's fingerprint, none used yet) */
+	hk?: { fp: string; n: number };
+	/** an app key (hidden-key chains): a plain public key that proves who this account is to apps and sites (sign-in, a page's
+	    stats, a buyer's note). It can sign nothing on the chain and moves nothing; changed or taken off by the account. */
+	app?: string;
 }
 /** `fees`: how much DZY this key may spend on transaction fees from the account (0 when not given), so a key
     allowed to send a token can never drain the account's DZY through fees */
@@ -346,7 +356,7 @@ export interface Side { asset: string; amount: number }
     chain minute `end`; the node's ticket book (one-time hash keys, wots.ts) starts at `root` and has signed `n` blocks; `seed` is the top of
     its random chain. `stop`: out of the raffle until moved to a machine again; the stake stays held all the same. `hand`: a key
     made on the node that can sign one thing, the node's check-ins (that it is up), so the account key never sits on the node. */
-export interface Reg { amt: number; at: number; end: number; root: string; seed: string; n: number; stop?: true; /** the node's hand key: it signs node.checkin for this account and nothing else */ hand?: string; /** the node's last ticket sets before `root` (newest last): a double block signed with one of them can still be proven */ was?: string[]; /** the node's own vault signing key's address (0x...): it signs vault payouts it checked on the chain */ vault?: string }
+export interface Reg { amt: number; at: number; end: number; root: string; seed: string; n: number; stop?: true; /** standby machines for this same account (spares): each its own ticket book and hand key, ready to take over when the active node has gone silent (node.takeover) */ spares?: { root: string; seed: string; hand: string }[]; /** when its active machine last changed hands by a takeover, or its first spare was named before it ever checked in (chain time): silence is counted from then at the earliest */ since?: number; /** the node's hand key: it signs node.checkin for this account and nothing else */ hand?: string; /** the node's last ticket sets before `root` (newest last): a double block signed with one of them can still be proven */ was?: string[]; /** the node's own vault signing key's address (0x...): it signs vault payouts it checked on the chain */ vault?: string; /** who helped start this node (an account running a node itself): it earns RULES.sponsorBp of this node's pay for RULES.sponsorDays */ by?: string }
 export interface Offer { maker: string; give: Side; want: Side; until?: number }
 /** one completed trade: the maker sold `sold` and was paid `paid`, by `taker`, in block `h` at time `t` */
 export interface Trade { h: number; t: number; offer: string; maker: string; taker: string; sold: Side; paid: Side; via?: string }
@@ -668,12 +678,26 @@ export const voteMessage = (chain: string, type: 'prevote' | 'precommit', height
 	'dzy-vote:' + canon({ chain, type, height, round, block });
 
 /** the exact text a sender signs; the chain name inside stops a transaction being replayed on another chain */
-export const txMessage = (t: Omit<Tx, 'sig' | 'payerSig'>) => 'dzy-tx:' + canon({ chain: t.chain, from: t.from, nonce: t.nonce, type: t.type, data: t.data, signer: t.signer, payer: t.payer, tip: t.tip, max: t.max });
+export const txMessage = (t: Omit<Tx, 'sig' | 'payerSig'>) => 'dzy-tx:' + canon({ chain: t.chain, from: t.from, nonce: t.nonce, type: t.type, data: t.data, signer: t.signer, payer: t.payer, tip: t.tip, max: t.max, key: t.key, next: t.next, payerKey: t.payerKey, payerNext: t.payerNext });
 export const txId = (t: Omit<Tx, 'sig' | 'payerSig'>) => sha256(txMessage(t));
 /** what a fee payer signs: exactly the sender's transaction, under its own label so neither signature can stand in for the other */
 export const payerMessage = (t: Omit<Tx, 'sig' | 'payerSig'>) => 'dzy-pay:' + txMessage(t);
 export async function signTx(secret: string, t: Omit<Tx, 'sig' | 'payerSig'>): Promise<Tx> {
 	return { ...t, sig: await sign(secret, txMessage(t)) };
+}
+/** sign with a hidden key line (hkOn chains): key number n signs, and the transaction names key n+1's fingerprint. The chain
+    expects n = the account's hk.n for its main line (0 before its first transaction). A transaction that was sent and not taken
+    is sent again as it was: a different one is signed only once the chain has moved past this key. */
+export async function signHiddenTx(line: string, n: number, t: Omit<Tx, 'sig' | 'payerSig' | 'key' | 'next'>): Promise<Tx> {
+	const now = await lineKey(line, n), next = await keyPrint((await lineKey(line, n + 1)).pub);
+	const body = { ...t, key: now.pub, next };
+	return { ...body, sig: await sign(now.secret, txMessage(body)) };
+}
+/** a hidden key line agrees to pay a transaction's fee: the sender must already have named payer, payerKey and payerNext */
+export async function signHiddenPayer(line: string, n: number, tx: Tx): Promise<Tx> {
+	const now = await lineKey(line, n);
+	if (!tx.payer || tx.payerKey !== now.pub) throw new Error('this transaction names another payer key');
+	return { ...tx, payerSig: await sign(now.secret, payerMessage(tx)) };
 }
 /** the payer agrees to pay a transaction's fee. The transaction must already name this payer (the sender signed that). */
 export async function signPayer(secret: string, tx: Tx): Promise<Tx> {
@@ -693,8 +717,9 @@ function plainFee(s: State, tx: Pick<Tx, 'from' | 'type' | 'data'>): number {
 	if (tx.type === 'mint' && tx.from === s.authority && tx.data?.asset === NATIVE) return 0;
 	if ((tx.type === 'xoffer.attest' || tx.type === 'order.attest') && s.validators.includes(tx.from)) return 0; // validators reporting a payment: part of running the chain
 	if (tx.type === 'contract.call' || tx.type === 'contract.deploy') return gasFee(s, gasLimitOf(tx.data));
-	if (s.heart && tx.type === 'node.checkin' && isCandidate(s, tx.from) && canon(tx.data).length <= 1_000) return 0; // a validator saying it is there (at most one every few minutes): part of running the chain, and a small one must not be eaten by it
+	if (s.heart && tx.type === 'node.checkin' && (isCandidate(s, tx.from) || benchOver(s, tx.from, s.time)) && canon(tx.data).length <= 1_000) return 0; // a validator saying it is there (at most one every few minutes): part of running the chain, and a small one must not be eaten by it
 	if (tx.type === 'ticket.answer') return 0; // collecting a raffle prize is free (and each ticket can be collected once)
+	if (tx.type === 'node.takeover') return 0; // a spare taking over: signed by its hand key, which holds no DZY (at most once per silent spell)
 	if ((tx.type === 'x.price' || tx.type === 'evidence' || tx.type === 'ticket.evidence') && s.regs && regLive(s, tx.from) && s.validators.includes(tx.from)) return 0; // the raffle chain: a maker's prices and proofs of cheating, part of running the chain
 	if (tx.type === 'credit.take' && s.sun) return 0; // taking starter credit: an account with no DZY could not pay (limited to creditPerDay a day)
 	if ((tx.type === 'sun.attest' || tx.type === 'sun.btc') && s.validators.includes(tx.from)) return 0;
@@ -805,7 +830,7 @@ function depositCounts(s: State, height: number, pay: { net: string; coin: strin
    - No cap: a free market. A sale is limited only by what the reserve holds of that coin; the chain's fees, paid on
      every move, are what lift DZY over time.
    Locks made before stay as they were (their owners close them as before). */
-const RESERVE_FROM: Record<string, number> = { 'dznye-mainnet': 11_400 };
+const RESERVE_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 11_400 };
 /* The shop (4 Dec 2026, the owner: "like gold: you give value in dollars, I give the same value in DZY; no personal contracts;
    buy with anything that has a dollar value, and upgrade the list as coins change or die").
    From SHOP_FROM, DZY has one price, in dollars, and is bought and sold through the one shared reserve against the ACCEPTED
@@ -816,7 +841,7 @@ const RESERVE_FROM: Record<string, number> = { 'dznye-mainnet': 11_400 };
    in one coin, or a stale price, cannot cost the others much. The reserve's dollar value is what sets the price.
    And the chain makes no new personal contracts that hold DZY or coin: no new DZY locks (sun.ts), no new DUSD loans.
    Everything made before stays as promised. Node stakes (the raffle) are not contracts of this kind: they run the chain. */
-const SHOP_FROM: Record<string, number> = { 'dznye-mainnet': 28_975 }; // mainnet: set 4 Dec 2026 (live height 28,945)
+const SHOP_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 28_975 }; // mainnet: set 4 Dec 2026 (live height 28,945)
 const SHOP_COINS: Record<string, { from: number; coins: readonly string[] }[]> = {};
 const STABLE_COINS: ReadonlySet<string> = new Set(['USDC', 'USDT']);
 const SHOP_DEFAULT: readonly string[] = ['USDC', 'USDT', 'ETH', 'BTC', 'SOL'];
@@ -862,8 +887,21 @@ function shopValue(s: State, coin: string, amount: number, usd: bigint, time: nu
    - it counts as unbacked, like the founder's first 8,500 DZY, so it adds nothing to what the reserve owes;
    - this account's DZY cannot be sold into the reserve (it can be spent, sent, staked), so the allocation cannot be turned
      into the dollars buyers paid in. */
-const ALLOC = { to: '6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4', dzy: 591_500 * DZY };
-const ALLOC_FROM: Record<string, number> = { 'dznye-mainnet': 30_300 }; // set 4 Dec 2026 (live height 30,007, the chain waiting for its leader's quota to reset)
+// dzy-mainnet: 4% of the 12,000,000 (the owner, 5 Dec 2026): 480,000 with the 8,500 bought in genesis, so 471,500 moved here.
+// dznye-mainnet (the old chain, kept so its blocks still replay): 5%, 600,000 with the 8,500, so 591,500.
+const ALLOC = { to: '6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4', dzy: 471_500 * DZY };
+const ALLOC_DZY: Record<string, number> = { 'dznye-mainnet': 591_500 * DZY };
+/** who gets the allocation on a chain. dzy-mainnet has hidden keys, so its founder account must be a key line's address (the
+    founder's old address is a plain key and could never sign there): written here at launch; launch/sun-genesis.mjs checks it. */
+const ALLOC_TO: Record<string, string> = { 'dzy-mainnet': '222591fa568f8a589315d179f596ea67875fdad991b1d71947c9c3508d1ec434' };
+/** the network's fee account (@dzy) on a chain: sale fees, premium names, fee.set / fee.clear, gallery moderation. On a chain
+    with hidden keys it is the founder's key line (ALLOC_TO): the old fee account is a plain key and could never sign there. */
+const TEST_FEE_TO = new Map<string, string>();
+/** TEST ONLY: a test chain's fee account (null: back to the rule) */
+export function testFeeTo(chain: string, to: string | null) { if (to === null) TEST_FEE_TO.delete(chain); else TEST_FEE_TO.set(chain, to); }
+export const feeTo = (chain: string) => TEST_FEE_TO.get(chain) ?? (Object.hasOwn(ALLOC_TO, chain) ? ALLOC_TO[chain] : RULES.saleFeeTo);
+export const allocTo = (chain: string) => TEST_ALLOC.get(chain)?.to ?? (Object.hasOwn(ALLOC_TO, chain) ? ALLOC_TO[chain] : ALLOC.to);
+const ALLOC_FROM: Record<string, number> = { 'dzy-mainnet': 2, 'dznye-mainnet': 30_300 }; // set 4 Dec 2026 (live height 30,007, the chain waiting for its leader's quota to reset)
 const TEST_ALLOC = new Map<string, { from: number; to?: string; dzy?: number }>();
 /** TEST ONLY: the block a test chain makes the founder allocation at, to whom and how much (null: back to the rule) */
 export function testAllocFrom(chain: string, height: number | null, to?: string, dzy?: number) { if (height === null) TEST_ALLOC.delete(chain); else TEST_ALLOC.set(chain, { from: height, to, dzy }); }
@@ -872,7 +910,7 @@ export const allocFrom = (chain: string) => TEST_ALLOC.get(chain)?.from ?? (Obje
 export const reserveBarred = (s: State, who: string) => !!s.alloc && s.alloc.to === who;
 function allocate(s: State, height: number) {
 	if (!s.sun || s.alloc) return;
-	const t = TEST_ALLOC.get(s.chain), to = t?.to ?? ALLOC.to, n = Math.min(t?.dzy ?? ALLOC.dzy, s.sun.salePot);
+	const t = TEST_ALLOC.get(s.chain), to = allocTo(s.chain), n = Math.min(t?.dzy ?? (Object.hasOwn(ALLOC_DZY, s.chain) ? ALLOC_DZY[s.chain] : ALLOC.dzy), s.sun.salePot);
 	if (n <= 0) return;
 	s.sun.salePot -= n; add(s, to, NATIVE, n);
 	const x = xOf(s); x.unbacked = (x.unbacked ?? 0) + n;
@@ -917,12 +955,12 @@ export function reserveSale(s: State, coin: string, dzy: number, time: number = 
    - Nothing new enters people's hands without coin behind it: from the switch the Sun's drip and its free fees for small
      accounts stop (sun.ts); validators and holders are paid from the fees people pay, DZY already in hands.
    - The price moves with the coins themselves (Bitcoin up, DZY up by its share) and with every fee left in the reserve. */
-const INDEX_FROM: Record<string, number> = { 'dznye-mainnet': 13_500 };
+const INDEX_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 13_500 };
 /* Gold in the reserve (24 Nov 2026): tokenized gold, PAXG and XAUT (an ounce each, in the Ethereum
    vault, priced by Chainlink's XAU / USD feed), from the same block as the index. With the dollars and the crypto it
    makes the reserve a mix: steady, with a kick. */
 const GOLD = new Set(['PAXG', 'XAUT']);
-const GOLD_FROM: Record<string, number> = { 'dznye-mainnet': 13_500 };
+const GOLD_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 13_500 };
 const TEST_GOLD = new Map<string, number>();
 /** TEST ONLY: the block gold counts from on a test chain (null: back to the rule) */
 export function testGoldFrom(chain: string, height: number | null) { if (height === null) TEST_GOLD.delete(chain); else TEST_GOLD.set(chain, height); }
@@ -1036,13 +1074,29 @@ function feeFromTrade(s: State, tx: Tx, payer: string, fee: number): FeeTrade | 
 	const undo = () => { sub(s, payer, NATIVE, need); u.salePot += need; u.sold -= need; xOf(s).pot![coin] -= units; s.assets['x' + coin].supply += units; add(s, payer, 'x' + coin, units); };
 	return { data: amount + units > has ? shrink(amount, has - units) : d, lay, lift, make, undo };
 }
+/* Hidden keys (the owner, 5 Dec 2026: "the username is licensed to the address; nobody can guess the key"). On these chains the
+   chain never holds a public key at rest, only the fingerprint of the key that signs next. An account's address is the
+   fingerprint of its first key. Each transaction shows the key that signs it once (`key`) and names the next fingerprint
+   (`next`); that key is then retired. A quantum computer has nothing to work on while an account rests (a fingerprint cannot be
+   turned back into a key); a key it sees in a payment is already retired once the payment is final. Device and agent keys are
+   fingerprints too, and turn over the same way. A plain signature against an address is never taken here, so an address (a
+   hash) can never be treated as a public key. Node hand keys keep their plain, limited path (duties only, no coins). */
+const HK_FROM: Record<string, number> = { 'dzy-mainnet': 1 };
+const TEST_HK = new Map<string, number>();
+/** TEST ONLY: the block a test chain switches hidden keys on at (null: back to the rule) */
+export function testHiddenFrom(chain: string, height: number | null) { if (height === null) TEST_HK.delete(chain); else TEST_HK.set(chain, height); }
+const hkFrom = (chain: string) => TEST_HK.get(chain) ?? (Object.hasOwn(HK_FROM, chain) ? HK_FROM[chain] : Infinity);
+/** hidden keys apply to the block being made (height + 1) */
+export const hkOn = (s: State) => s.height + 1 >= hkFrom(s.chain);
+/** the fingerprint the account's own key line signs with next (its address before its first transaction) */
+export const hkNow = (s: State, addr: string) => (own(s.accounts, addr) ? s.accounts[addr].hk?.fp : undefined) ?? addr;
 /** what a hash key signs: for this chain, this account and this turn only */
 export const qMessage = (chain: string, account: string, n: number, d: { root: string; key?: string; only?: boolean; act?: unknown }) => 'dzy-q:' + canon({ chain, account, n, root: d.root, ...(d.key === undefined ? {} : { key: d.key }), ...(d.only === undefined ? {} : { only: d.only }), ...(d.act === undefined ? {} : { act: d.act }) });
 /** what a hash key may do as its account, in one step */
 /** what a node's hand key may sign for its account (the raffle chain): its check-ins and its duties in running the chain,
     each free of fees. Nothing that moves the account's coins, stake or keys. */
 export const NODE_DUTIES: ReadonlySet<string> = new Set(['node.checkin', 'x.price', 'xoffer.attest', 'order.attest', 'sun.attest', 'sun.btc', 'ticket.answer', 'evidence', 'ticket.evidence']);
-const Q_ACTS: ReadonlySet<string> = new Set(['transfer', 'transfer.many', 'stake.unbond', 'stake.withdraw', 'stake.undelegate', 'stake.claim', 'offer.create', 'offer.cancel', 'swap', 'x.sell', 'x.close', 'key.add', 'key.remove', 'name.set', 'lock.stake', 'node.register', 'node.move', 'node.stop', 'node.renew', 'node.vault']);
+const Q_ACTS: ReadonlySet<string> = new Set(['transfer', 'transfer.many', 'stake.unbond', 'stake.withdraw', 'stake.undelegate', 'stake.claim', 'offer.create', 'offer.cancel', 'swap', 'x.sell', 'x.close', 'key.add', 'key.remove', 'name.set', 'lock.stake', 'node.register', 'node.move', 'node.stop', 'node.renew', 'node.vault', 'node.spare']);
 /** stake that came from locks and is still held */
 export const keptNow = (s: State, st: Stake) => (st.kept ?? []).filter((k) => k.m > (s.sun?.minute ?? 0)).reduce((n, k) => n + k.n, 0);
 export const locksOfX = (s: State) => (s.heart ? s.xlocks : s.x?.locks);
@@ -1205,7 +1259,7 @@ function sideOf(s: State, v: unknown): Side {
    so a refused transaction leaves no trace. */
 /** what a handler may know beyond the transaction (worked out before, while waiting is still allowed), and what it
     reports back (the gas a contract used, so the unused part of the fee is given back) */
-interface Ctx { height: number; payer: string; contract?: string; sigsOk?: boolean; gasUsed?: number; failed?: string; secretHash?: string; linkOk?: boolean; giftOk?: boolean; taskOk?: boolean; stepSig?: boolean; side?: string; fee?: number }
+interface Ctx { height: number; payer: string; /** the key that signed when it is not the account's own (a node's hand key) */ signer?: string; contract?: string; sigsOk?: boolean; gasUsed?: number; failed?: string; secretHash?: string; linkOk?: boolean; giftOk?: boolean; taskOk?: boolean; stepSig?: boolean; side?: string; fee?: number }
 /** what applyTx can report back: the fee paid, the gas a contract used, and why a contract call failed while running */
 export interface TxReport { fee?: number; gasUsed?: number; failed?: string }
 type Handler = (s: State, from: string, d: Record<string, unknown>, id: string, time: number, ctx: Ctx) => () => void;
@@ -1287,7 +1341,7 @@ const ORDER_DECIMALS: Readonly<Record<string, number>> = Object.freeze({ USDC: 6
    validators count it only with its proof: its merkle path to a block whose headers carry the work and are buried deep
    enough (btc.ts checkBtcPayment). As with every payment made straight to a creator on another chain, the creators' fee
    goes on their tab (feeOwed) and is taken from their next earnings on Dznye. */
-const ORDER_BTC_FROM: Record<string, number> = { 'dznye-mainnet': 11_100 }; // switched on 24 Nov 2026
+const ORDER_BTC_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 11_100 }; // switched on 24 Nov 2026
 const TEST_ORDER_BTC = new Map<string, number>();
 /** TEST ONLY: the block a test chain takes Bitcoin at checkout from (null: back to the rule) */
 export function testOrderBtcFrom(chain: string, height: number | null) { if (height === null) TEST_ORDER_BTC.delete(chain); else TEST_ORDER_BTC.set(chain, height); }
@@ -1306,7 +1360,7 @@ const NATIVE_PAY = new Set(['ETH', 'BNB', 'POL', 'AVAX']);
    - selling (item.buy, a checkout) needs the seller to have joined (creator.join, free to do): joining puts $5 on what
      they owe, taken from their first sales and tips, like any fee owed.
    Blocks before it replay under the rules as they were. Other chains keep the old checkout. */
-const CHECKOUT_V2_FROM: Record<string, number> = { 'dznye-mainnet': 7400 };
+const CHECKOUT_V2_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 7400 };
 const TEST_CHECKOUT_V2 = new Map<string, number>();
 /** TEST ONLY: the block a test chain starts the vault checkout from (null: back to the rule) */
 export function testCheckoutV2From(chain: string, height: number | null) { if (height === null) TEST_CHECKOUT_V2.delete(chain); else TEST_CHECKOUT_V2.set(chain, height); }
@@ -1318,7 +1372,7 @@ export const CREATOR_JOIN_USD = 5_000_000;
    the $5 is taken from the next sales, in whatever coin they are paid in, as before; or the creator pays it any time,
    in any coin the chain prices (fee.pay). It goes to the network's fee account, like the creators' fee. */
 export const JOIN_TRIAL_MS = 40 * 86_400_000;
-const JOIN_TRIAL_FROM: Record<string, number> = { 'dznye-mainnet': 11_100 };
+const JOIN_TRIAL_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 11_100 };
 const TEST_JOIN_TRIAL = new Map<string, number>();
 /** TEST ONLY: the block a test chain gives shops their free days from (null: back to the rule) */
 export function testJoinTrialFrom(chain: string, height: number | null) { if (height === null) TEST_JOIN_TRIAL.delete(chain); else TEST_JOIN_TRIAL.set(chain, height); }
@@ -1331,7 +1385,7 @@ export const creatorJoined = (s: State, a: string, height: number = s.height + 1
    buyer pays: the resale fee comes out of it. The fee is the creator's to set on the item (`resale`, 1% to 10%; 2% when
    they set none): 70% of it goes to the creator, 30% to the network's fee account (@dzy). Only numbered editions: a file sold
    without limit is copied, not owned. Older blocks replay as they were; other chains: from the start, unless set. */
-const RESALE_FROM: Record<string, number> = { 'dznye-mainnet': 10_000 }; // live height 7,977 when written, 22 Nov 2026
+const RESALE_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 10_000 }; // live height 7,977 when written, 22 Nov 2026
 const TEST_RESALE = new Map<string, number>();
 /** TEST ONLY: the block a test chain takes resales from (null: back to the rule) */
 export function testResaleFrom(chain: string, height: number | null) { if (height === null) TEST_RESALE.delete(chain); else TEST_RESALE.set(chain, height); }
@@ -1374,7 +1428,7 @@ export function soldLock(s: State, seller: string, item: string, next: unknown):
    through the shop (item.buy, or a checkout paid from any chain) hands the buyer one copy in the same step; a resale moves
    the owner's copy; and whoever holds a copy, however they got it, owns the item (GET /owned). A creator who no longer holds a
    copy cannot sell one: a checkout already paid then gives the buyer their money back, on Dznye. */
-const NFT_ITEMS_FROM: Record<string, number> = { 'dznye-mainnet': 11_100 }; // switched on 24 Nov 2026
+const NFT_ITEMS_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 11_100 }; // switched on 24 Nov 2026
 const TEST_NFT_ITEMS = new Map<string, number>();
 /** TEST ONLY: the block a test chain links items to NFTs from (null: back to the rule) */
 export function testNftItemsFrom(chain: string, height: number | null) { if (height === null) TEST_NFT_ITEMS.delete(chain); else TEST_NFT_ITEMS.set(chain, height); }
@@ -1440,7 +1494,7 @@ function wdzyIn(s: State, from: string, d: Record<string, unknown>, time: number
    the chain refuses a slot that is not open, is past or too far ahead, or is full. The business sees every order and
    booking (GET /biz/<address>); anyone sees how full each slot is (GET /slots/<seller>/<item>). */
 export const BIZ = Object.freeze({ kinds: ['order', 'book', 'table', 'pass'] as readonly string[], noteMax: 140, aheadMs: 180 * 86_400_000, keep: 400, seatsMax: 500 });
-const BIZ_FROM: Record<string, number> = { 'dznye-mainnet': 11_100 }; // switched on 24 Nov 2026
+const BIZ_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 11_100 }; // switched on 24 Nov 2026
 const TEST_BIZ = new Map<string, number>();
 /** TEST ONLY: the block a test chain opens business offers from (null: back to the rule) */
 export function testBizFrom(chain: string, height: number | null) { if (height === null) TEST_BIZ.delete(chain); else TEST_BIZ.set(chain, height); }
@@ -1523,7 +1577,7 @@ function completeOrder(s: State, key: string, amount: number, time: number, seen
 		const asset = 'x' + o.coin, x = xOf(s); x.vaults[`${o.net}:${o.coin}`] = (x.vaults[`${o.net}:${o.coin}`] ?? 0) + amount;
 		claimAsset(s, o.coin).supply += amount; claimAsset(s, o.coin).minted += amount;
 		const fee = saleFee(amount, feeBpsOf(s)), back = collectOwed(s, o.seller, asset, amount - fee)();
-		add(s, o.seller, asset, amount - fee - back); if (fee + back) add(s, RULES.saleFeeTo, asset, fee + back);
+		add(s, o.seller, asset, amount - fee - back); if (fee + back) add(s, feeTo(s.chain), asset, fee + back);
 	} else (s.feeOwed ??= {})[o.seller] = feeOwedOf(s, o.seller) + saleFee(o.usd, feeBpsOf(s));
 	orderDrop(s, key);
 }
@@ -2550,14 +2604,14 @@ const HANDLERS: Record<string, Handler> = {
 		const pay = usdCost(s, asset, usd, time) ?? fail(`the chain has no price for ${asset} right now: pay with DZY, xUSDC or xUSDT`);
 		if (pay > max) fail('the price changed: look again');
 		if (balanceOf(s, from, asset) < pay) fail('not enough balance');
-		return () => { sub(s, from, asset, pay); add(s, RULES.saleFeeTo, asset, pay); if (pending) { delete s.joinDue![from]; if (emptyOf(s.joinDue!)) delete s.joinDue; } if (s.feeOwed) delete s.feeOwed[from]; };
+		return () => { sub(s, from, asset, pay); add(s, feeTo(s.chain), asset, pay); if (pending) { delete s.joinDue![from]; if (emptyOf(s.joinDue!)) delete s.joinDue; } if (s.feeOwed) delete s.feeOwed[from]; };
 	},
 	/** the network's fee account sets the creators' fee (from the checkout upgrade): 0 to 20%, in basis points. It counts from
 	    the next sale; nothing already paid changes. */
 	'fee.set'(s, from, d) {
 		for (const k of Object.keys(d)) if (k !== 'bps') fail(`"${k}" is not expected here`);
 		if (!checkoutV2(s)) fail('the fee setting opens with the checkout upgrade');
-		if (from !== RULES.saleFeeTo) fail('only the fee account sets the fee');
+		if (from !== feeTo(s.chain)) fail('only the fee account sets the fee');
 		const bps = Number.isSafeInteger(d.bps) && (d.bps as number) >= 0 && (d.bps as number) <= SALE_FEE_MAX_BPS ? (d.bps as number) : fail(`bps: a whole number from 0 to ${SALE_FEE_MAX_BPS} (20%)`);
 		return () => { s.saleFeeBps = bps; };
 	},
@@ -2566,7 +2620,7 @@ const HANDLERS: Record<string, Handler> = {
 	'fee.clear'(s, from, d) {
 		for (const k of Object.keys(d)) if (!['who', 'usd', 'tx'].includes(k)) fail(`"${k}" is not expected here`);
 		if (!checkoutV2(s)) fail('clearing fees opens with the checkout upgrade');
-		if (from !== RULES.saleFeeTo) fail('only the fee account clears fees');
+		if (from !== feeTo(s.chain)) fail('only the fee account clears fees');
 		const who = isAddr(d.who) ? d.who : fail('who: a Dznye address');
 		const usd = Number.isSafeInteger(d.usd) && (d.usd as number) > 0 ? (d.usd as number) : fail('usd: a whole number of µ$ above zero');
 		if (d.tx !== undefined && !(typeof d.tx === 'string' && /^[0-9A-Za-z]{32,100}$/.test(d.tx))) fail('tx: the payment\'s id');
@@ -2583,7 +2637,7 @@ const HANDLERS: Record<string, Handler> = {
 		const fee = saleFee(amount, feeBpsOf(s)), usd = usdWorth(s, asset, amount, time), owed = collectOwed(s, to, asset, amount - fee);
 		return () => {
 			const back = owed(); // fees the creator owes for outside payments, paid from this first
-			sub(s, from, asset, amount); add(s, to, asset, amount - fee - back); if (fee + back) add(s, RULES.saleFeeTo, asset, fee + back);
+			sub(s, from, asset, amount); add(s, to, asset, amount - fee - back); if (fee + back) add(s, feeTo(s.chain), asset, fee + back);
 			const b = ((s.tipboxes ??= {})[to] ??= { total: {}, n: 0, last: [] });
 			b.total[asset] = (own(b.total, asset) ? b.total[asset] : 0) + amount; b.n += 1; if (usd) b.usd = (b.usd ?? 0) + usd;
 			b.last.push({ from, asset, amount, ...(usd ? { usd } : {}), ...(d.msg ? { msg: d.msg as string } : {}), at: time });
@@ -2629,7 +2683,7 @@ const HANDLERS: Record<string, Handler> = {
 		return () => {
 			const back = owed(); // fees the creator owes for outside payments, paid from this first
 			if (card) { sub(s, seller, card, 1); add(s, from, card, 1); } // the card itself, in the same step
-			sub(s, from, asset, pay); add(s, seller, asset, pay - fee - back); if (fee + back) add(s, RULES.saleFeeTo, asset, fee + back);
+			sub(s, from, asset, pay); add(s, seller, asset, pay - fee - back); if (fee + back) add(s, feeTo(s.chain), asset, fee + back);
 			// a membership runs 30 days from now, or from when the last one ends if it is still running
 			(s.owned ??= {})[k] = { at: time, asset, paid: pay, ...(usd ? { usd } : {}), ...(v.month ? { until: Math.max(time, had?.until ?? 0) + MONTH_MS } : {}), ...(edOn(s) ? (v.editions && !had ? { ed: (sold?.n ?? 0) + 1 } : had?.ed ? { ed: had.ed } : {}) : {}) };
 			const x = ((s.sales ??= {})[sk] ??= { n: 0, total: 0 }); x.n += 1; x.total += pay; if (usd) x.usd = (x.usd ?? 0) + usd;
@@ -2688,7 +2742,7 @@ const HANDLERS: Record<string, Handler> = {
 			sub(s, from, asset, pay);
 			add(s, owner, asset, x.owner);
 			if (x.creator - back) add(s, seller, asset, x.creator - back);
-			if (x.founder + back) add(s, RULES.saleFeeTo, asset, x.founder + back);
+			if (x.founder + back) add(s, feeTo(s.chain), asset, x.founder + back);
 			delete s.listings![k]; if (emptyOf(s.listings!)) delete s.listings;
 			delete s.owned![k];
 			s.owned![mine] = { at: time, asset, paid: pay, usd: l.usd, ...(o.ed ? { ed: o.ed } : {}) };
@@ -2802,7 +2856,7 @@ const HANDLERS: Record<string, Handler> = {
 		const asset = d.asset === undefined ? NATIVE : assetOf(s, d.asset);
 		const cost = usdCost(s, asset, owed, time) ?? fail(`the chain has no price for ${asset} right now`);
 		if (balanceOf(s, from, asset) < cost) fail('not enough balance');
-		return () => { sub(s, from, asset, cost); add(s, RULES.saleFeeTo, asset, cost); delete s.feeOwed![from]; };
+		return () => { sub(s, from, asset, cost); add(s, feeTo(s.chain), asset, cost); delete s.feeOwed![from]; };
 	},
 
 	/* ---- tasks: a site pays its users for doing something (signing up, buying, reviewing, inviting), from its own coins ---- */
@@ -3007,6 +3061,14 @@ const HANDLERS: Record<string, Handler> = {
 		if (!(a.agents && own(a.agents, key)) && Object.keys(a.agents ?? {}).length >= RULES.maxKeys) fail(`an account can have ${RULES.maxKeys} agent keys`);
 		return () => { (a.agents ??= {})[key] = { asset, left: max, until, ...(fees ? { fees } : {}) }; };
 	},
+	/** set (key: a public key) or take off (key: null) this account's app key: it signs only to apps and sites, never on the chain */
+	'key.app'(s, from, d) {
+		if (!hkOn(s)) fail('app keys come with hidden keys');
+		for (const k of Object.keys(d)) if (k !== 'key') fail(`"${k}" is not expected here`);
+		const a = existing(s, from), key = d.key === null ? null : isAddr(d.key) && d.key !== from ? d.key : fail('key: a public key, or null to take it off');
+		if (key === null && !a.app) fail('this account has no app key');
+		return () => { if (key) a.app = key; else delete a.app; };
+	},
 	'agent.revoke'(s, from, d) {
 		const a = existing(s, from);
 		const key = a.agents && own(a.agents, d.key) ? d.key : fail('that agent key is not on this account');
@@ -3149,7 +3211,8 @@ const HANDLERS: Record<string, Handler> = {
 	/** the crew upgrade: a staked key's node says it is online, and where to reach it (other nodes connect to it) */
 	'node.checkin'(s, from, d, _id, time) {
 		if (!crewOn(s)) fail('nodes check in from the crew upgrade on');
-		if (!isCandidate(s, from)) fail(`stake at least ${RULES.crewMinStake / DZY} DZY first`);
+		const back = benchOver(s, from, s.time); // a benched node whose bench is over (by the chain's clock, as its free fee is): this check-in brings it back
+		if (!isCandidate(s, from) && !back) fail(`stake at least ${RULES.crewMinStake / DZY} DZY first`);
 		// a public address makes it reachable, and so able to be drawn to make blocks; without one, it only checks
 		const url = d.url === undefined ? undefined : typeof d.url === 'string' && d.url.length <= 200 && /^https?:\/\/[^\s/?#]+(\/[^\s?#]*)?$/.test(d.url) ? d.url.replace(/\/+$/, '') : fail('a node\'s public address is http or https');
 		// the block it checked: one of the last few, by height and hash. A node following another chain cannot know it
@@ -3163,7 +3226,7 @@ const HANDLERS: Record<string, Handler> = {
 		const hr = Math.floor(time / 3_600_000), hrs = was?.hr === hr ? (was.hrs ?? 1) : (was?.hrs ?? 0) + 1;
 		if (d.big !== undefined && !(s.heart && Number.isSafeInteger(d.big) && (d.big as number) >= HEART.sizeMin && (d.big as number) <= HEART.sizeMax)) fail('big: the biggest block this node takes, in bytes');
 		const seat = s.heart && url !== undefined ? seatFor(s, from, was, time) : undefined;
-		return () => { (s.nodes ??= {})[from] = { ...(url === undefined ? {} : { url }), at: time, hr, hrs, ...(s.heart ? clockAfter(s, was, time) : {}), ...(seat ? { seat } : {}), ...(d.big !== undefined ? { big: d.big as number } : {}) }; };
+		return () => { if (back) { delete s.stakes![from].jailed; delete s.stakes![from].missed; } (s.nodes ??= {})[from] = { ...(url === undefined ? {} : { url }), at: time, hr, hrs, ...(s.heart ? clockAfter(s, was, time) : {}), ...(seat ? { seat } : {}), ...(d.big !== undefined ? { big: d.big as number } : {}) }; };
 	},
 	/* ---- the raffle chain: starting a node is a contract (RAFFLE-CHAIN.md 0) ----
 	   Signed by the owner's account, on the owner's own device. The node itself never holds the account's key: only its
@@ -3172,7 +3235,7 @@ const HANDLERS: Record<string, Handler> = {
 	    book (`root`, the first one-time key) and the top of its random chain (`seed`). */
 	'node.register'(s, from, d) {
 		if (!raffleOn(s)) fail('nodes are started by contract from the raffle chain\'s block on');
-		for (const k of Object.keys(d)) if (!['amount', 'fromStake', 'days', 'root', 'seed', 'hand', 'vault'].includes(k)) fail(`"${k}" is not expected here`);
+		for (const k of Object.keys(d)) if (!['amount', 'fromStake', 'days', 'root', 'seed', 'hand', 'vault', 'by'].includes(k)) fail(`"${k}" is not expected here`);
 		if (s.stakes?.[from]?.tomb) fail('this key was caught signing two different votes and can never stake again');
 		const was = regOf(s, from), now = s.sun!.minute;
 		if (was && was.end > now) fail('this account already runs a node until its term ends: node.move gives it a new machine, node.renew a longer term');
@@ -3187,6 +3250,8 @@ const HANDLERS: Record<string, Handler> = {
 		const days = typeof d.days === 'number' && Number.isSafeInteger(d.days) && d.days >= RULES.regMinDays && d.days <= RULES.regMaxDays ? d.days : fail(`days: a whole number of days, ${RULES.regMinDays} to ${RULES.regMaxDays}`);
 		const { root, seed } = regKeys(s, d, null), hand = handOf(s, from, d.hand), vault = vaultOf(s, from, d.vault);
 		const end = now + days * 1440;
+		// the sponsor: only on an account's first node (so nobody can swap theirs later), and only someone running a node now
+		const by = d.by === undefined ? undefined : !isAddr(d.by) ? fail('by: the account that helped start this node') : d.by === from ? fail('by: someone else, not this account') : was ? fail('by: named on the first node of an account only') : (regOf(s, d.by)?.end ?? 0) > now && !regOf(s, d.by)!.stop ? d.by : fail('by: that account runs no node now');
 		return () => {
 			if (fromStake) {
 				// every part already held (from locks) that would end sooner is held to the end of the term (a promise is only ever
@@ -3200,7 +3265,7 @@ const HANDLERS: Record<string, Handler> = {
 				const st = stakeOf(s, from); st.bond += amount; (st.kept ??= []).push({ n: amount, m: end }); clock?.(st);
 			}
 			if (was) (s.usedRegKeys ??= []).push(was.root, was.seed);
-			(s.regs ??= {})[from] = { amt: amount, at: now, end, root, seed, n: 0, ...(hand ? { hand } : {}), ...(vault ? { vault } : {}) };
+			(s.regs ??= {})[from] = { amt: amount, at: now, end, root, seed, n: 0, ...(hand ? { hand } : {}), ...(vault ? { vault } : {}), ...(by ? { by } : {}) };
 		};
 	},
 	/** Give the node a new machine (a new ticket book and random chain): the term and the stake go on as they were. Also
@@ -3216,6 +3281,39 @@ const HANDLERS: Record<string, Handler> = {
 		return () => { (s.usedRegKeys ??= []).push(r.root, r.seed, ...(r.hand ? [r.hand] : [])); r.root = root; r.seed = seed; r.n = 0; delete r.stop; if (hand) r.hand = hand; else delete r.hand; if (vault) r.vault = vault; else delete r.vault; };
 	},
 	/** Take the node out of the raffle (a machine lost or stolen). The stake stays held until the term ends. */
+	/** Name a standby machine for this account's node (a spare: its own ticket book, random chain and hand key), or drop one.
+	    { root, seed, hand } adds; { drop: <hand> } drops (its keys are retired for good). */
+	'node.spare'(s, from, d, _id, time) {
+		if (!sparesOn(s)) fail('spares are not on this chain yet');
+		const r = regOf(s, from) ?? fail('this account runs no node');
+		if (r.end <= s.sun!.minute) fail("this node's term is over: start it again with node.register");
+		if (d.drop !== undefined) {
+			if (Object.keys(d).length !== 1) fail('drop: only the hand key of the spare to drop');
+			const i = (r.spares ?? []).findIndex((x) => x.hand === d.drop);
+			if (i < 0) fail('no spare with that hand key');
+			return () => { const [x] = r.spares!.splice(i, 1); (s.usedRegKeys ??= []).push(x.root, x.seed, x.hand); if (!r.spares!.length) delete r.spares; };
+		}
+		for (const k of Object.keys(d)) if (!['root', 'seed', 'hand'].includes(k)) fail(`"${k}" is not expected here`);
+		if ((r.spares?.length ?? 0) >= SPARES.max) fail(`a node has at most ${SPARES.max} spares: drop one first`);
+		const { root, seed } = regKeys(s, d, r), hand = d.hand === undefined ? fail("hand: the spare's own hand key (it signs the takeover)") : handOf(s, from, d.hand)!;
+		return () => { (r.spares ??= []).push({ root, seed, hand }); if (!(s.nodes && own(s.nodes, from)) && r.since === undefined) r.since = time; };
+	},
+	/** A spare takes over its account's node: signed by the spare's own hand key, only once the active machine has not checked
+	    in for SPARES.silentMs. The spare's book and hand become the node's; the old machine's are retired for good. */
+	'node.takeover'(s, from, d, _id, time, ctx) {
+		if (!sparesOn(s)) fail('spares are not on this chain yet');
+		if (Object.keys(d).length) fail('a takeover names nothing: the spare is the key that signed');
+		const r = regOf(s, from) ?? fail('this account runs no node');
+		if (r.end <= s.sun!.minute) fail("this node's term is over: start it again with node.register");
+		const x = spareOf(s, from, ctx.signer) ?? fail("only one of this node's spares takes over, signed by its own hand key");
+		const last = Math.max(s.nodes && own(s.nodes, from) ? s.nodes[from].at : 0, r.since ?? 0);
+		if (!r.stop && time - last < SPARES.silentMs) fail(`the active machine checked in ${Math.round((time - last) / 60_000)} minutes ago: a spare takes over after ${SPARES.silentMs / 60_000} silent minutes`);
+		return () => {
+			(s.usedRegKeys ??= []).push(r.root, r.seed, ...(r.hand ? [r.hand] : []));
+			r.root = x.root; r.seed = x.seed; r.n = 0; r.hand = x.hand; r.since = time; delete r.stop;
+			r.spares = r.spares!.filter((y) => y !== x); if (!r.spares.length) delete r.spares;
+		};
+	},
 	'node.vault'(s, from, d) {
 		if (!raffleOn(s)) fail('nodes are started by contract from the raffle chain\'s block on');
 		for (const k of Object.keys(d)) if (k !== 'vault') fail(`"${k}" is not expected here`);
@@ -3424,7 +3522,7 @@ const HANDLERS: Record<string, Handler> = {
 		const v2 = namesV2On(s, ctx.height);
 		const name = typeof d.name === 'string' && (v2 ? isNameV2(d.name) : isName(d.name)) ? d.name
 			: fail(v2 ? 'a name is 4 to 20 small letters, digits or dashes (1 to 3 characters: a premium name), starting and ending with a letter or digit' : 'a name is 3 to 20 small letters, digits or dashes, starting and ending with a letter or digit');
-		if (RESERVED.has(name) && from !== s.authority) fail('that name is kept for the chain itself');
+		if ((RESERVED.has(name) || reservedOn(s.chain, name)) && from !== s.authority) fail('that name is kept for the chain itself');
 		const holder = s.names && own(s.names, name) ? s.names[name] : null;
 		if (holder === from) fail('this account already has that name');
 		if (holder) fail('that name is taken');
@@ -3434,7 +3532,7 @@ const HANDLERS: Record<string, Handler> = {
 			const cost = usdCost(s, NATIVE, usd) ?? fail('premium names open once DZY has a price');
 			if (balanceOf(s, ctx.payer, NATIVE) < cost) fail(`@${name} is a premium name: $${usd / 1e6} in DZY (${(cost / DZY).toLocaleString('en-US', { maximumFractionDigits: 2 })} DZY)`);
 			return () => {
-				sub(s, ctx.payer, NATIVE, cost); add(s, RULES.saleFeeTo, NATIVE, cost);
+				sub(s, ctx.payer, NATIVE, cost); add(s, feeTo(s.chain), NATIVE, cost);
 				giveName(s, from, name); premiumTaken(s, name.length);
 			};
 		}
@@ -3463,7 +3561,7 @@ const HANDLERS: Record<string, Handler> = {
 	    that account's name, if it had one */
 	'name.grant'(s, from, d, _id, _t, ctx) {
 		if (!namesV2On(s, ctx.height)) fail('premium names are not open yet');
-		if (from !== RULES.saleFeeTo && from !== s.authority) fail('only the fee account gives premium names');
+		if (from !== feeTo(s.chain) && from !== s.authority) fail('only the fee account gives premium names');
 		const name = typeof d.name === 'string' && isNameV2(d.name) && d.name.length <= 3 ? d.name : fail('a premium name is 1 to 3 small letters or digits');
 		const to = typeof d.to === 'string' && /^[0-9a-f]{64}$/.test(d.to) ? d.to : fail('to: the account that gets the name');
 		if (s.names && own(s.names, name)) fail('that name is taken');
@@ -3549,7 +3647,7 @@ export const PREMIUM_NAME_STEP: Readonly<Record<number, number>> = { 1: 5_000_00
 /** what the next premium name of this length costs, in µ$ */
 export const premiumNameUsd = (s: State, len: number) => PREMIUM_NAME_BASE + PREMIUM_NAME_STEP[len] * (s.premiumSold?.[String(len)] ?? 0);
 function premiumTaken(s: State, len: number) { const k = String(len); (s.premiumSold ??= {})[k] = (s.premiumSold[k] ?? 0) + 1; }
-const NAMES_V2_FROM: Record<string, number> = { 'dznye-mainnet': 4_885 }; // just ahead of the live height (4,858) when deployed, 20 Nov 2026
+const NAMES_V2_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 4_885 }; // just ahead of the live height (4,858) when deployed, 20 Nov 2026
 const TEST_NAMES_V2 = new Map<string, number>();
 /** TEST ONLY: the block a test chain takes the new name rules from (null: back to the rule) */
 export function testNamesV2From(chain: string, height: number | null) { if (height === null) TEST_NAMES_V2.delete(chain); else TEST_NAMES_V2.set(chain, height); }
@@ -3561,6 +3659,10 @@ function giveName(s: State, who: string, name: string) {
 	(s.names ??= {})[name] = who; a.name = name;
 }
 /** names nobody but the chain's issuing key may take, so nobody can pose as the project */
+/** names kept on one chain only (older chains replay as they were): on dzy-mainnet @dzy is the network's, given by its fee
+    account to itself with name.grant (launch/owner.mjs name dzy) */
+const RESERVED_ON: Record<string, readonly string[]> = { 'dzy-mainnet': ['dzy'] };
+export const reservedOn = (chain: string, name: string) => Object.hasOwn(RESERVED_ON, chain) && RESERVED_ON[chain].includes(name);
 export const RESERVED: ReadonlySet<string> = new Set(['dznye', 'admin', 'administrator', 'treasury', 'support', 'help', 'official', 'chain', 'wallet', 'api', 'explorer', 'status', 'developers', 'validator', 'security', 'root', 'system', 'team', 'staff']);
 /** who has this name, or null */
 export const whoIs = (s: State, name: string) => (s.names && own(s.names, name) ? s.names[name] : null);
@@ -3831,9 +3933,9 @@ export const X_COINS: Readonly<Record<string, { decimals: number; nets: readonly
    network. Before a set block of each chain only the first coins and networks count (the table as it was), so every
    block before it keeps the old rules and a node that has not updated agrees with every block until then. */
 const X_FIRST: Readonly<Record<string, readonly string[]>> = Object.freeze({ BTC: ['btc'], ETH: ['eth', 'base', 'arb', 'op'], SOL: ['sol'], USDC: ['eth', 'base', 'arb', 'op', 'polygon', 'avax', 'sol'] });
-const X_MORE_FROM: Record<string, number> = { 'dznye-mainnet': 2_800 };
+const X_MORE_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 2_800 };
 /** edition numbers (#3 of 50) on what buyers own: from this block on mainnet (older blocks replay as they were) */
-const ED_FROM: Record<string, number> = { 'dznye-mainnet': 4_600 };
+const ED_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 4_600 };
 const edOn = (s: State, height: number = s.height + 1) => height >= (Object.hasOwn(ED_FROM, s.chain) ? ED_FROM[s.chain] : 0);
 const TEST_X_MORE = new Map<string, number>();
 /** TEST ONLY: the block a test chain takes the new coins from (null: back to the rule) */
@@ -3859,7 +3961,7 @@ export const X_LIMITS: Readonly<Record<string, { deposit: number; vault: number 
    its size or for how full the vault is; every block before it replays under the limits as they were, so a node that has
    not updated agrees with every block until it. Other chains keep the limits. What stays: the sale's own end (3,000,000
    DZY), the need for an agreed coin price, and "park". */
-const X_UNLIMITED_FROM: Record<string, number> = { 'dznye-mainnet': 6_900 }; // live height 6,769 when deployed, 21 Nov 2026
+const X_UNLIMITED_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 6_900 }; // live height 6,769 when deployed, 21 Nov 2026
 const TEST_X_UNLIMITED = new Map<string, number>();
 /** TEST ONLY: the block a test chain lifts the limits from (null: back to the rule) */
 export function testXUnlimitedFrom(chain: string, height: number | null) { if (height === null) TEST_X_UNLIMITED.delete(chain); else TEST_X_UNLIMITED.set(chain, height); }
@@ -3869,7 +3971,7 @@ export const X_ADDRESS: Readonly<Record<string, RegExp>> = Object.freeze({ btc: 
     within 2%: then the middle reading. Otherwise there is none, and trades wait. */
 export const X_PRICE_AGE = 60 * 60_000, X_PRICE_SPREAD_BP = 200;
 // dznye-mainnet: from block 720 nothing is burned (the owner, 2026-11-17); buying waits for the first vault to be listed
-const X_FROM: Record<string, number> = { 'dznye-mainnet': 720 };
+const X_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 720 };
 const TEST_X = new Map<string, number>();
 /** TEST ONLY: the block a test chain opens the exchange at (null: back to the rule) */
 export function testExchangeFrom(chain: string, height: number | null) { if (height === null) TEST_X.delete(chain); else TEST_X.set(chain, height); }
@@ -3880,7 +3982,7 @@ export const exchangeOn = (s: State, height: number = s.height + 1) => !!s.sun &
    the top, while buying it had walked the curve up: a deposit closed at once came back less 0.1% and left DZY over for
    nothing ($10,000 round left 4,271 DZY). From it, closing walks the same curve back down. No lock had ever been closed
    on the live chain before it, so every block replays the same. Other chains: from the start, unless set. */
-const CLOSE_FROM: Record<string, number> = { 'dznye-mainnet': 8_300 };
+const CLOSE_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 8_300 };
 const TEST_CLOSE = new Map<string, number>();
 /** TEST ONLY: the block a test chain closes locks on the curve from (null: back to the rule) */
 export function testCloseFrom(chain: string, height: number | null) { if (height === null) TEST_CLOSE.delete(chain); else TEST_CLOSE.set(chain, height); }
@@ -3986,7 +4088,7 @@ export const exchangeVaultFrom = (s: State, net: string): number | undefined => 
 /** the index as anyone may see it: on since which block, the price, what the reserve holds and is worth, the DZY in hands
     and how many of them are still unbacked (early DZY, washed by fees), and the part of every fee that washes */
 export function indexView(s: State) {
-	const f = xFloor(s), from = indexFrom(s.chain);
+	const f = s.sun ? xFloor(s) : null, from = indexFrom(s.chain); // a chain with no Sun (a test chain) has no floor to show
 	const held = Object.entries(s.x?.pot ?? {}).filter(([, n]) => n > 0).map(([coin, units]) => { const p = xPrice(s, coin); return { coin, units, usd: p === null ? null : N((B(units) * B(p)) / 10n ** B(X_COINS[coin].decimals)) }; });
 	return { retired: s.x?.retired ?? {}, from: Number.isFinite(from) ? from : null, on: s.x?.index ?? null, price: indexOn(s) ? indexPrice(s) ?? s.x?.nav ?? null : null, reserveUsd: f ? N(f.usd) : null, hands: f ? N(f.hands) : null, unbacked: s.x?.unbacked ?? 0, feeBps: RULES.xFeeBps, washBp: N(WASH_BP), held };
 }
@@ -3998,11 +4100,11 @@ export function exchangeView(s: State) {
 		const claims = s.assets['x' + c]?.supply ?? 0, locked = Object.entries(locksOfX(s) ?? {}).filter(([q]) => q.endsWith(':' + c)).reduce((n, [, v]) => n + v, 0);
 		return [c, { name: k.name, decimals: k.decimals, nets: k.nets, vaults: Object.fromEntries(k.nets.filter((n) => own(vaults, n)).map((n) => [n, vaults[n]])), held, total, claims, locked, pot: s.x?.pot?.[c] ?? 0, ...(s.heart ? { fees: heartCoin(s)[c] ?? 0 } : {}), price: xPrice(s, c), limits: xUnlimited(s) ? {} : X_LIMITS[c] }];
 	}));
-	const f = xFloor(s), btc = xPrice(s, 'BTC');
+	const f = s.sun ? xFloor(s) : null, btc = xPrice(s, 'BTC');
 	const floor = f ? { usd: f.perDzy, sats: btc ? N((B(f.perDzy) * 100_000_000n) / B(btc)) : null } : null;
 	const dzyUsd = s.sun ? spotPrice(s) : null;
 	const pays = Object.entries(s.xpays ?? {}).slice(-50).map(([id, p]) => ({ id, ...p }));
-	return { open: exchangeOn(s), checkoutVault: checkoutV2(s), btcOrders: orderBtcOn(s), reserve: { open: reserveOn(s), from: Number.isFinite(reserveFrom(s.chain)) ? reserveFrom(s.chain) : null }, index: indexView(s), wdzy: { open: wdzyOn(s), mint: wdzyMint(s.chain), held: s.wdzy?.held ?? 0, cap: wdzyCap(s.chain) }, nftItems: { open: nftItemsOn(s), from: Number.isFinite(nftItemsFrom(s.chain)) ? nftItemsFrom(s.chain) : null }, resale: { open: resaleOn(s), from: Number.isFinite(resaleFrom(s.chain)) ? resaleFrom(s.chain) : null, ...RESALE }, fee: { bps: feeBpsOf(s), to: RULES.saleFeeTo }, from: Number.isFinite(from) ? from : null, feeBps: RULES.xFeeBps, tradeFeeBps: RULES.xTradeBps, priceMaxAgeMs: X_PRICE_AGE, priceMaxSpreadBp: X_PRICE_SPREAD_BP, dzyPrice: dzyUsd, dzySats: dzyUsd !== null && btc ? N((B(dzyUsd) * 100_000_000n) / B(btc)) : null, btcUsd: btc, floor, coins, payouts: pays,
+	return { open: exchangeOn(s), checkoutVault: checkoutV2(s), btcOrders: orderBtcOn(s), reserve: { open: reserveOn(s), from: Number.isFinite(reserveFrom(s.chain)) ? reserveFrom(s.chain) : null }, index: indexView(s), wdzy: { open: wdzyOn(s), mint: wdzyMint(s.chain), held: s.wdzy?.held ?? 0, cap: wdzyCap(s.chain) }, nftItems: { open: nftItemsOn(s), from: Number.isFinite(nftItemsFrom(s.chain)) ? nftItemsFrom(s.chain) : null }, resale: { open: resaleOn(s), from: Number.isFinite(resaleFrom(s.chain)) ? resaleFrom(s.chain) : null, ...RESALE }, fee: { bps: feeBpsOf(s), to: feeTo(s.chain) }, from: Number.isFinite(from) ? from : null, feeBps: RULES.xFeeBps, tradeFeeBps: RULES.xTradeBps, priceMaxAgeMs: X_PRICE_AGE, priceMaxSpreadBp: X_PRICE_SPREAD_BP, dzyPrice: dzyUsd, dzySats: dzyUsd !== null && btc ? N((B(dzyUsd) * 100_000_000n) / B(btc)) : null, btcUsd: btc, floor, coins, payouts: pays,
 		shop: shopView(s),
 		dusd: { owed: s.assets.DUSD?.supply ?? 0, loans: keysOf(loansOfX(s) ?? {}).length, rateBps: RULES.loanRateBps, openBps: RULES.loanOpenBps, minBps: RULES.loanMinBps, liqBps: RULES.loanLiqBps, bonusBps: RULES.loanBonusBps } };
 }
@@ -4015,7 +4117,7 @@ export function exchangeView(s: State) {
    chain: the same chain and genesis, and every block before it keeps the old rules. */
 // dznye-core switched on at block 2,000 (it was replaced by dznye-mainnet before then); dznye-mainnet, the live chain,
 // and dznye-dev (the local preview's test chain) have the crew rules, checkers included, from their first block
-const CREW_FROM: Record<string, number> = { 'dznye-core': 2_000, 'dznye-mainnet': 1, 'dznye-dev': 1, 'dznye-raffle-trial': 1, 'dznye-swarm-trial': 1 };
+const CREW_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-core': 2_000, 'dznye-mainnet': 1, 'dznye-dev': 1, 'dznye-raffle-trial': 1, 'dznye-swarm-trial': 1 };
 const TEST_CREW = new Map<string, number>();
 /** TEST ONLY: the block a test chain starts the crew rules at (null: back to the rule) */
 export function testCrewFrom(chain: string, height: number | null) { if (height === null) TEST_CREW.delete(chain); else TEST_CREW.set(chain, height); }
@@ -4025,7 +4127,7 @@ export const crewOn = (s: State, height: number = s.height + 1) => height >= cre
 /* ---------- the raffle chain (RAFFLE-CHAIN.md 0) ----------
    Nodes started by contract: an account locks stake for a fixed term and names its node's ticket book. Off on every live chain
    until a block is set here; test chains switch it on with testRaffleFrom. */
-const RAFFLE_FROM: Record<string, number> = { 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2, 'dznye-mainnet': 28_800 }; // mainnet: set 4 Dec 2026 (live height 28759): nodes started by contract from this block; every node runs this code before it
+const RAFFLE_FROM: Record<string, number> = { 'dzy-mainnet': 2, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2, 'dznye-mainnet': 28_800 }; // mainnet: set 4 Dec 2026 (live height 28759): nodes started by contract from this block; every node runs this code before it
 const TEST_RAFFLE = new Map<string, number>();
 /** TEST ONLY: the block a test chain starts the raffle chain's rules at (null: back to the rule) */
 export function testRaffleFrom(chain: string, height: number | null) { if (height === null) TEST_RAFFLE.delete(chain); else TEST_RAFFLE.set(chain, height); }
@@ -4033,12 +4135,28 @@ export const raffleFrom = (chain: string) => TEST_RAFFLE.get(chain) ?? (Object.h
 /* Backups without repeats (4 Dec 2026): from this block a backup maker's rank is drawn from the members not drawn yet
    (heart.ts turnWithout), so every licensed node has a turn within the first n ranks and a small one can carry on when a
    large one stops. Rank 0 is unchanged. Live height 29,123 when set. */
-const TURNS_FROM: Record<string, number> = {}; // mainnet: off until rehearsed clean (a rehearsal with it on did not settle a payment)
+const TURNS_FROM: Record<string, number> = { 'dzy-mainnet': 2 }; // the old mainnet: off (a rehearsal with it on did not settle a payment)
 const TEST_TURNS = new Map<string, number>();
 /** TEST ONLY: the block a test chain draws backups without repeats from (null: back to the rule) */
 export function testTurnsFrom(chain: string, height: number | null) { if (height === null) TEST_TURNS.delete(chain); else TEST_TURNS.set(chain, height); }
 export const turnsWithout = (chain: string, height: number) => height >= (TEST_TURNS.get(chain) ?? (Object.hasOwn(TURNS_FROM, chain) ? TURNS_FROM[chain] : Infinity));
 export const raffleOn = (s: State, height: number = s.height + 1) => !!s.sun && !!s.heart && height >= raffleFrom(s.chain);
+/* One validator, several machines (spares): the account names standby machines for its node (node.spare), each with its own
+   ticket book and hand key. Only the active one makes blocks and checks in, so no key ever signs twice. When the active
+   node has not checked in for SPARES.silentMs, a spare's own hand key moves the node to that spare (node.takeover): no
+   owner's PIN, no restart. The old machine's keys are retired for good (as node.move does). The vault key stays the node's:
+   every machine of one validator runs with the same VAULT_KEY, so the vaults' signers do not change. Off on every live chain
+   until a block is set here (each node must run this code first); test chains switch it on with testSparesFrom. */
+const SPARES_FROM: Record<string, number> = { 'dzy-mainnet': 260 }; // set 6 Dec 2026 at live height 215, with all four nodes deployed before it
+const TEST_SPARES = new Map<string, number>();
+/** TEST ONLY: the block a test chain starts spares at (null: back to the rule) */
+export function testSparesFrom(chain: string, height: number | null) { if (height === null) TEST_SPARES.delete(chain); else TEST_SPARES.set(chain, height); }
+export const sparesFrom = (chain: string) => TEST_SPARES.get(chain) ?? (Object.hasOwn(SPARES_FROM, chain) ? SPARES_FROM[chain] : Infinity);
+export const sparesOn = (s: State, height: number = s.height + 1) => raffleOn(s, height) && height >= sparesFrom(s.chain);
+/** how many spares a node may name, and how long its active machine must be silent before a spare may take over */
+export const SPARES = { max: 4, silentMs: 30 * 60_000 } as const;
+/** is `signer` one of the account's spares' hand keys? */
+const spareOf = (s: State, from: string, signer: string | undefined) => (signer === undefined ? null : regOf(s, from)?.spares?.find((x) => x.hand === signer) ?? null);
 /** the account's node, if it has one */
 export const regOf = (s: State, a: string): Reg | null => (s.regs && own(s.regs, a) ? s.regs[a] : null);
 /** A node's ticket book root and random chain top, checked: 64 hex digits each, not the same, and never used by any node
@@ -4049,7 +4167,7 @@ function regKeys(s: State, d: Record<string, unknown>, was: Reg | null): { root:
 	const seed = hex64(d.seed) ? (d.seed as string) : fail('seed: the top of the node\'s random chain (64 hex digits)');
 	if (root === seed) fail('root and seed must differ');
 	if (was && (root === was.root || seed === was.seed)) fail('a moved node needs a new ticket book and a new random chain');
-	for (const r of Object.values(s.regs ?? {})) if (r.root === root || r.seed === seed || r.root === seed || r.seed === root) fail('that ticket book or random chain is already named by a node');
+	for (const r of Object.values(s.regs ?? {})) for (const b of [r, ...(r.spares ?? [])]) if (b.root === root || b.seed === seed || b.root === seed || b.seed === root) fail('that ticket book or random chain is already named by a node');
 	for (const u of s.usedRegKeys ?? []) if (u === root || u === seed) fail('that ticket book or random chain was used by a node before');
 	return { root, seed };
 }
@@ -4077,7 +4195,7 @@ function handOf(s: State, from: string, v: unknown): string | null {
 	if (!isAddr(v) || v === from) fail('hand: a key made on the node (an address), not the account itself');
 	const a = own(s.accounts, from) ? s.accounts[from] : null;
 	if (a?.keys?.includes(v as string) || (a?.agents && own(a.agents, v as string))) fail('hand: a key of its own, not one of the account\'s keys');
-	for (const r of Object.values(s.regs ?? {})) if (r.hand === v) fail('that hand key is already named by a node');
+	for (const r of Object.values(s.regs ?? {})) if (r.hand === v || r.spares?.some((x) => x.hand === v)) fail('that hand key is already named by a node');
 	if ((s.usedRegKeys ?? []).includes(v as string)) fail('that hand key was used by a node before');
 	return v as string;
 }
@@ -4131,6 +4249,23 @@ export function drawCrew(s: State, cands: string[], epoch: number): { validators
 }
 /** a candidate: under the crew rules, 1 DZY or more staked; before them (on a chain with the Sun), 1% of a seat. Not
     benched or barred. Holders may back it. */
+/* Back by itself (dzy-mainnet, 5 Dec 2026). A node that misses its turns three times in a row is benched; during a payment's
+   quick blocks that is a few seconds offline. Benched for a day, and back only when its owner signed validator.unjail from a
+   wallet, one short outage took a node out for a day, and a second outage that day stopped the chain (two of four nodes).
+   Here a bench lasts RETURN.benchMs, and once it is over the node's own check-in (its hand key, as always) brings it back.
+   A bench set for longer (a node caught lying, PROOF.liarOut) still runs its full time: only a bench that is over ends. */
+export const RETURN = { benchMs: 10 * 60_000 } as const;
+const RETURN_FROM: Record<string, number> = { 'dzy-mainnet': 1 };
+const TEST_RETURN = new Map<string, number>();
+/** TEST ONLY: the block short benches and the return by check-in start at on a test chain (null: back to the rule) */
+export function testReturnFrom(chain: string, height: number | null) { if (height === null) TEST_RETURN.delete(chain); else TEST_RETURN.set(chain, height); }
+export const returnOn = (s: State, height: number = s.height + 1) => height >= (TEST_RETURN.get(s.chain) ?? (own(RETURN_FROM, s.chain) ? RETURN_FROM[s.chain] : Infinity));
+/** benched, the bench is over, and nothing else keeps it out: its check-in brings it back (returnOn chains) */
+export const benchOver = (s: State, addr: string, time: number) => {
+	const st = s.stakes && own(s.stakes, addr) ? s.stakes[addr] : null;
+	if (!returnOn(s) || !st || st.tomb || st.jailed === undefined || time < st.jailed) return false;
+	return !(s.regs && raffleOn(s) && !regLive(s, addr));
+};
 export const isCandidate = (s: State, addr: string) => {
 	const st = s.stakes && own(s.stakes, addr) ? s.stakes[addr] : null;
 	if (!st || st.tomb || st.jailed !== undefined) return false;
@@ -4224,7 +4359,7 @@ export function endBlock(s: State, height: number, round: number, proposer: stri
 			for (const v of missed) { const m = own(s.stakes, v) ? s.stakes[v] : null; if (m && !m.tomb) { m.missed = (m.missed ?? 0) + 1; if (s.heart) missedTurn(s, v); } }
 			// bench at most one validator per block, and never the last one
 			const out = [...missed].sort().find((v) => own(s.stakes!, v) && (s.stakes![v].missed ?? 0) >= (s.heart ? HEART.missLimit : RULES.missLimit) && s.stakes![v].jailed === undefined && (!s.heart || benchable(s, v)));
-			if (out && n > 1) s.stakes[out].jailed = time + RULES.jailTime;
+			if (out && n > 1) s.stakes[out].jailed = time + (returnOn(s, height) ? RETURN.benchMs : RULES.jailTime);
 		}
 	}
 	const heartWas = !!s.heart; startHeart(s, height, time); if (s.heart && !heartWas) startLists(s); startTime(s, height); startProof(s, height); startFuture(s, height);
@@ -4256,14 +4391,25 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	}
 	const msg = txMessage(tx);
 	if (msg.length > (tx.type === 'ticket.evidence' && s.regs ? 24_000 : tx.type === 'contract.deploy' ? RULES.maxDeployChars : tx.type === 'transfer.many' ? RULES.maxBatchChars : tx.type === 'evm.run' && s.heart ? EVM_RULES.maxRaw + 1_000 : tx.type === 'x.prove' && s.heart?.proof ? RULES.maxBtcChars + 3_000 : tx.type === 'q.run' && s.heart?.fut ? FUTURE.qChars : tx.type === 'blob.look' && s.heart && nftUpOn(s, s.height + 1) ? Math.ceil(NFT_UP.lookMax / 3) * 4 + 2_000 /* a look of up to 32 KB, from the NFT upgrade */ : (tx.type.startsWith('layer.') || tx.type.startsWith('blob.')) && s.heart ? RULES.maxProofChars : RULES.maxTxChars)) fail('transaction too big');
-	if (!(await verify(tx.signer ?? tx.from, msg, tx.sig))) fail('bad signature');
-	if (tx.payer !== undefined && (typeof tx.payerSig !== 'string' || !(await verify(tx.payer, payerMessage(tx), tx.payerSig)))) fail('bad payer signature');
+	// hidden keys: the account's own line signs with `key` and names `next`; only a node's hand key still signs plainly
+	const hidden = hkOn(s);
+	if (!hidden && (tx.key !== undefined || tx.next !== undefined || tx.payerKey !== undefined || tx.payerNext !== undefined)) fail('hidden keys are not on this chain');
+	if (hidden) {
+		if (tx.signer === undefined) { if (!isAddr(tx.key) || !isAddr(tx.next)) fail('sign with your key and name your next key fingerprint (key, next)'); }
+		else if (tx.key !== undefined || tx.next !== undefined) fail('a hand key signs plainly: no key or next');
+		if (tx.payer !== undefined ? !isAddr(tx.payerKey) || !isAddr(tx.payerNext) : tx.payerKey !== undefined || tx.payerNext !== undefined) fail('the payer signs with its key and names its next (payerKey, payerNext)');
+		if (tx.cosigs !== undefined) fail('co-signatures are not on this chain yet');
+		if (tx.type.startsWith('channel.') || tx.type === 'account.multisig') fail('payment channels and shared accounts are not on this chain yet');
+	}
+	const keyFp = hidden && tx.key !== undefined ? await keyPrint(tx.key) : '', payerFp = hidden && tx.payerKey !== undefined ? await keyPrint(tx.payerKey) : '';
+	if (!(await verify(hidden && tx.signer === undefined ? tx.key! : tx.signer ?? tx.from, msg, tx.sig))) fail('bad signature');
+	if (tx.payer !== undefined && (typeof tx.payerSig !== 'string' || !(await verify(hidden ? tx.payerKey! : tx.payer, payerMessage(tx), tx.payerSig)))) fail('bad payer signature');
 	if (tx.type === 'evidence') { // a proof of cheating: both votes must really carry that validator's signature
 		for (const v of [voteOf(tx.data.a), voteOf(tx.data.b)]) if (!(await verify(v.validator, voteMessage(s.chain, v.type, v.height, v.round, v.block), v.sig))) fail('a vote in that proof is not signed by that validator');
 	}
 	const id = await sha256(msg);
 	if (tx.side !== undefined && (tx.type !== 'blob.part' || !s.heart || typeof tx.side !== 'string' || tx.side.length > RULES.maxPartChars)) fail('only a file\'s part brings bytes beside it');
-	const ctx: Ctx = { height: s.height + 1, payer: tx.payer ?? tx.from, ...(tx.side === undefined ? {} : { side: tx.side }) };
+	const ctx: Ctx = { height: s.height + 1, payer: tx.payer ?? tx.from, ...(tx.side === undefined ? {} : { side: tx.side }), ...(tx.signer === undefined ? {} : { signer: tx.signer }) };
 	// co-signatures: other keys agreeing to exactly this transaction (for accounts that need several keys)
 	const cosigners = new Set<string>();
 	if (tx.cosigs !== undefined) {
@@ -4282,7 +4428,15 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	}
 	if ((tx.type === 'layer.prove' || tx.type === 'layer.force') && s.heart && tx.data.op && typeof tx.data.op === 'object') { // a layer's step: its owner's signature
 		const seen = tx.type === 'layer.force' ? { fo: tx.from } : (tx.data.seen as { fo?: unknown } | undefined);
-		try { const op = checkOp(tx.data.op); if (op.k !== 'd' && typeof tx.data.id === 'string' && isOwner(seen?.fo)) ctx.stepSig = await verify(seen!.fo as string, opMessage(s.chain, tx.data.id, op), op.sig); } catch { /* the handler says why */ }
+		try {
+			const op = checkOp(tx.data.op);
+			if (op.k !== 'd' && typeof tx.data.id === 'string' && isOwner(seen?.fo)) {
+				const fo = seen!.fo as string, app = hidden ? s.accounts[fo]?.app : undefined;
+				// hidden-key chains: your own layer.force is signed by your hidden key already (the step is in what it signs); a step
+				// proved by the operator carries your app key's signature (a layer is an app: its steps are your app activity)
+				ctx.stepSig = hidden ? (tx.type === 'layer.force' && fo === tx.from) || (!!app && await verify(app, opMessage(s.chain, tx.data.id, op), op.sig)) : await verify(fo, opMessage(s.chain, tx.data.id, op), op.sig);
+			}
+		} catch { /* the handler says why */ }
 	}
 	if (tx.type === 'gift.claim' && typeof tx.data.id === 'string' && typeof tx.data.to === 'string' && typeof tx.data.sig === 'string') {
 		const g = s.gifts && own(s.gifts, tx.data.id) ? s.gifts[tx.data.id] : null;
@@ -4304,9 +4458,24 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	}
 	// No waiting below this line: the checks and the change happen as one step, so two transactions cannot interleave.
 	const acct = own(s.accounts, tx.from) ? s.accounts[tx.from] : null;
-	let agent: Agent | null = null, byHand = false;
-	if (tx.signer === undefined) { if (acct?.off) fail('this key cannot sign for that account'); }
-	else if (acct?.keys?.includes(tx.signer)) { /* a full device key */ }
+	let agent: Agent | null = null, byHand = false, agentKey = tx.signer, line: 'main' | 'device' | 'agent' | '' = '';
+	if (hidden && tx.signer === undefined) { // which of the account's key lines signed: its main line, a device, or an agent
+		if (keyFp === hkNow(s, tx.from)) { if (acct?.off) fail('this key cannot sign for that account'); line = 'main'; }
+		else if (acct?.keys?.includes(keyFp)) line = 'device';
+		else if (acct?.agents && own(acct.agents, keyFp)) {
+			line = 'agent'; agent = acct.agents[keyFp]; agentKey = keyFp;
+			if (tx.type !== 'transfer') fail('an agent key can only send');
+			if (time > agent.until) fail('this agent key has ended');
+			if (tx.data.asset !== agent.asset || !isAmount(tx.data.amount) || tx.data.amount > agent.left) fail('that is more than this agent key is allowed');
+		} else fail('this key cannot sign for that account (each key signs once: a used key is retired)');
+		if (tx.next === keyFp || tx.next === hkNow(s, tx.from) || acct?.keys?.includes(tx.next!) || (acct?.agents && own(acct.agents, tx.next))) fail('next: a new key fingerprint');
+	}
+	else if (tx.signer === undefined) { if (acct?.off) fail('this key cannot sign for that account'); }
+	else if (!hidden && acct?.keys?.includes(tx.signer)) { /* a full device key */ }
+	else if (tx.type === 'node.takeover' && sparesOn(s) && spareOf(s, tx.from, tx.signer)) { // a spare's hand key: it can only take over
+		if (tx.payer !== undefined || tx.cosigs !== undefined || tx.tip !== undefined) fail("a spare's hand key only takes over");
+		byHand = true;
+	}
 	else if (s.regs && own(s.regs, tx.from) && s.regs[tx.from].hand === tx.signer) { // a node's hand key (the raffle chain)
 		if (!NODE_DUTIES.has(tx.type)) fail('a node\'s hand key only checks in and does its duties (prices, confirmations); everything else is signed by the account');
 		if (!regLive(s, tx.from)) fail('this node is not in the raffle');
@@ -4314,7 +4483,7 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 		if (feeFor(s, tx) !== 0) fail('a node\'s hand key pays no fees: this duty is not free here');
 		byHand = true;
 	}
-	else if (acct?.agents && own(acct.agents, tx.signer)) {
+	else if (!hidden && acct?.agents && own(acct.agents, tx.signer)) {
 		agent = acct.agents[tx.signer];
 		if (tx.type !== 'transfer') fail('an agent key can only send');
 		if (time > agent.until) fail('this agent key has ended');
@@ -4325,7 +4494,13 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 		if (acct.multi.keys.includes(tx.signer ?? tx.from)) signed.add(tx.signer ?? tx.from);
 		if (signed.size < acct.multi.need) fail(`this account needs ${acct.multi.need} of its ${acct.multi.keys.length} keys to sign; ${signed.size} did`);
 	}
-	if (acct?.q?.only && !byHand) fail('this account moves only by its hash key (q.run)');
+	if (acct?.q?.only && !byHand) fail('this account moves only by its hash key (q.run)'); // (its q.run is handed in by another account)
+	let payerLine: 'main' | 'device' | '' = '';
+	if (hidden && tx.payer !== undefined) {
+		const pa = own(s.accounts, tx.payer) ? s.accounts[tx.payer] : null;
+		if (payerFp === hkNow(s, tx.payer) && !pa?.off) payerLine = 'main'; else if (pa?.keys?.includes(payerFp)) payerLine = 'device'; else fail('that key cannot sign for the payer (each key signs once)');
+		if (tx.payerNext === payerFp || tx.payerNext === hkNow(s, tx.payer) || pa?.keys?.includes(tx.payerNext!)) fail('payerNext: a new key fingerprint');
+	}
 	if (tx.payer !== undefined && own(s.accounts, tx.payer) && s.accounts[tx.payer].q?.only) fail('that payer moves only by its hash key');
 	if (tx.payer !== undefined && own(s.accounts, tx.payer) && s.accounts[tx.payer].multi) fail('an account that needs several keys cannot pay others\' fees');
 	const next = nonceOf(s, tx.from) + 1;
@@ -4370,6 +4545,8 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	if (fromTrade && !early) { if (takes) payerAcct!.bal[NATIVE] = before; fromTrade.lift(); fromTrade.make(); if (takes) before = payerAcct!.bal[NATIVE]; } // passed: the fee's purchase, for real
 	if (s.sun) { if (takes) payerAcct!.bal[NATIVE] = before; sunCharge(s, tx.from, payer, fee, bySun, entries > 0); } // the sender renews; the fee waits in the profit pot
 	account(s, tx.from).nonce = tx.nonce;
+	if (line) turnKey(s, tx.from, line, keyFp, tx.next!);
+	if (payerLine) turnKey(s, tx.payer!, payerLine, payerFp, tx.payerNext!);
 	commit();
 	if (entries) keptAdd(s, entries * KEPT.entryBytes);
 	if (ctx.gasUsed !== undefined) workAdd(s, ctx.gasUsed, roomOf(s).gas); // a contract's work fills the block as bytes do
@@ -4392,9 +4569,17 @@ export async function applyTx(s: State, tx: Tx, time: number = s.time, proposer?
 	if (report) { report.fee = used; if (ctx.gasUsed !== undefined) report.gasUsed = ctx.gasUsed; if (ctx.failed) report.failed = ctx.failed; }
 	if (agent && acct?.agents) {
 		agent.left -= tx.data.amount as number;
-		if (agent.left === 0) { delete acct.agents[tx.signer!]; if (!Object.keys(acct.agents).length) delete acct.agents; }
+		if (agent.left === 0) { delete acct.agents[line === 'agent' ? tx.next! : agentKey!]; if (!Object.keys(acct.agents).length) delete acct.agents; }
 	}
 	return id;
+}
+
+/** a hidden key has signed: its line moves on to the next fingerprint (the main line also counts the keys it has used) */
+function turnKey(s: State, who: string, line: 'main' | 'device' | 'agent', was: string, next: string) {
+	const a = account(s, who);
+	if (line === 'main') a.hk = { fp: next, n: (a.hk?.n ?? 0) + 1 };
+	else if (line === 'device') a.keys = a.keys!.map((k) => (k === was ? next : k));
+	else { const g = a.agents![was]; delete a.agents![was]; a.agents![next] = g; }
 }
 
 /** one fingerprint of every account, asset and open offer */

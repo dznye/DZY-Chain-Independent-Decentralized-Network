@@ -154,8 +154,11 @@ await test('Whoever joins just before the switch is no anchor: the anchors are t
 	await send(s, W, 'stake.bond', { amount: dzy(1_900) }); await check(s, W); await send(s, F, 'stake.bond', { amount: dzy(100) }); await check(s, F);
 	await minutes(s, 12);
 	assert.deepEqual(s.heart.anchors, [F.address]); assert.ok(say(s, F) >= weights(s).need);
-	const src = (await import('node:fs')).readFileSync(new URL('./src/heart.ts', import.meta.url), 'utf8'), g = JSON.parse((await import('node:fs')).readFileSync(new URL('./launch/dznye-mainnet.genesis.json', import.meta.url), 'utf8'));
-	for (const v of (g.sun ?? g).validators) assert.ok(src.includes(`'${v}'`), 'the live chain\'s starting validator is not the anchor');
+	// the live chain (dzy-mainnet) is anchored by its four owners, written down in heart.ts; the founder who bought in the
+	// genesis is one of them (its genesis validator only makes the first blocks, and is no anchor)
+	const g = JSON.parse((await import('node:fs')).readFileSync(new URL('./launch/dzy-mainnet.genesis.json', import.meta.url), 'utf8')), anchors = H.anchorsOf(g.sun.chain);
+	assert.equal(new Set(anchors).size, 4, 'dzy-mainnet has four distinct anchors');
+	for (const s of g.sun.sales) assert.ok(anchors.includes(s.to), 'the founder is not an anchor');
 });
 await test('The anchors are not dropped because a check-in was late, nor benched, while they carry the chain', async () => {
 	const s = await founded(); await send(s, W, 'stake.bond', { amount: dzy(1_000) });

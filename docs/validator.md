@@ -58,8 +58,20 @@ licenses it from a wallet. Rewards go to the owner's account.
 
    It copies and checks the chain from its peers, makes its own keys, and waits for a license.
 
-4. License it from your wallet. Its request is at `https://your-node.example.com/license`: a `node.register` with the
-   node's keys filled in. Add the stake and the term, and sign it with your account:
+   Or, in one line, with the runner (the peers come from the chain's own list):
+
+   ```
+   node node/runner.mjs --owner @yourname --public-url https://your-node.example.com
+   ```
+
+4. License it from your wallet. **The easy way:** wallet.dznye.com, **Run a node**: paste the node's address, the stake
+   and the days, and sign with your PIN. The wallet reads the node's request, checks it names your account, and asks
+   before moving a licence you already hold to it (`node.move`). The optional **sponsor** box names the account that
+   helped you start (it must run a node itself): for the licence's first 365 days, a tenth of what this node earns goes
+   to them, and the rest to you.
+
+   By hand: its request is at `https://your-node.example.com/license`: a `node.register` with the node's keys filled in.
+   Add the stake and the term (and `by`, a sponsor's address, if you have one), and sign it with your account:
 
    ```
    { "type": "node.register", "data": { ...the request's data..., "amount": 6900000000, "days": 1095 } }

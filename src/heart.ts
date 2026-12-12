@@ -31,10 +31,10 @@ import { emptyOf, keysOf, peek } from './layer.ts';
 import { evmRoom, FUTURE, fullness, workAdd } from './work.ts';
 export { evmRoom, FUTURE, fullness, workAdd };
 // @ts-ignore: plain JavaScript, shared with the tested model
-import { RULES as V2 } from '../v2/rules.mjs';
+import { RULES as V2, UNIT as V2_UNIT } from '../v2/rules.mjs';
 // @ts-ignore
 import { salePrice, saleUnitsFor } from '../v2/sale.mjs';
-import { isCandidate, isOnline, RULES as LEDGER, weightOf, type State } from './ledger.ts';
+import { isCandidate, isOnline, returnOn, RULES as LEDGER, weightOf, type State } from './ledger.ts';
 
 const B = BigInt, N = Number, DZY = 100_000_000;
 const fail = (m: string): never => { throw new Error(m); };
@@ -95,15 +95,17 @@ export interface HeartState {
 }
 
 /* ---------- when ---------- */
-const HEART_FROM: Record<string, number> = { 'dznye-mainnet': 8_760, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // set on 22 Nov 2026 (live height 8,709): every node runs this code before it
+const HEART_FROM: Record<string, number> = { 'dzy-mainnet': 2, 'dznye-mainnet': 8_760, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // set on 22 Nov 2026 (live height 8,709): every node runs this code before it
 /** The starting validators of a chain (its genesis). Fixed here, not "whoever makes blocks when the upgrade starts": otherwise
     someone could join just before and be an anchor. A chain not listed: its validators at that moment (test chains). */
-const ANCHORS: Record<string, readonly string[]> = { 'dznye-mainnet': ['6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4'] };
+const ANCHORS: Record<string, readonly string[]> = { 'dznye-mainnet': ['6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4'], 'dzy-mainnet': ['222591fa568f8a589315d179f596ea67875fdad991b1d71947c9c3508d1ec434', 'd287c63f36f36209873929dd4c9b900e85c03915969b33ffac75bf82cddccd16', 'fb91b61dff9e84985bb6050f135ea1ad507cf13f9628002236697b289b31b8ac', 'abbac5f062af6bd3abe1e38f7db285b1d8c8070579864da5109e26b91d0fbe22'] };
 const TEST_HEART = new Map<string, number>(), TEST_ANCHORS = new Map<string, string[]>();
+/** The owner's anchor nodes written for a chain (none for a chain without the list): the launch checks dzy-mainnet has 4. */
+export const anchorsOf = (chain: string): readonly string[] => (own(ANCHORS, chain) ? ANCHORS[chain] : []);
 /** TEST ONLY: the first block a test chain makes by these rules (null: back to the rule) */
 export function testHeartFrom(chain: string, height: number | null, anchors?: string[]) { if (height === null) TEST_HEART.delete(chain); else TEST_HEART.set(chain, height); if (anchors) TEST_ANCHORS.set(chain, anchors); }
 export const heartFrom = (chain: string) => TEST_HEART.get(chain) ?? (own(HEART_FROM, chain) ? HEART_FROM[chain] : Infinity);
-const TIME_FROM: Record<string, number> = { 'dznye-mainnet': 8_820, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // the owner's rules, as early as possible (22 Nov 2026, live height 8,773): every node runs this code before it
+const TIME_FROM: Record<string, number> = { 'dzy-mainnet': 2, 'dznye-mainnet': 8_820, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // the owner's rules, as early as possible (22 Nov 2026, live height 8,773): every node runs this code before it
 const TEST_TIME = new Map<string, number>();
 /** TEST ONLY: the first block a test chain makes by the time rules */
 export function testTimeFrom(chain: string, height: number | null) { if (height === null) TEST_TIME.delete(chain); else TEST_TIME.set(chain, height); }
@@ -113,7 +115,7 @@ export const timeFrom = (chain: string) => TEST_TIME.get(chain) ?? (own(TIME_FRO
     once, whatever its size (23 Nov 2026). The wait for anyone to object (`wait`, x.doubt, x.drop) is there but
     off: a chain may set how much counts at once in a day (`waitOver`), and only past that does a payment wait. */
 export const PROOF = Object.freeze({ sure: 50_000_000_000, wait: 30 * 60_000, hold: 6 * 3_600_000, guardian: 86_400, depth: 6, dust: 1_000, liarBp: 1_000, liarOut: 30 * 86_400_000 });
-const PROOF_FROM: Record<string, number> = { 'dznye-mainnet': 8_985, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // set on 23 Nov 2026 (live height 8,938): every node runs this code before it
+const PROOF_FROM: Record<string, number> = { 'dzy-mainnet': 2, 'dznye-mainnet': 8_985, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // set on 23 Nov 2026 (live height 8,938): every node runs this code before it
 const TEST_PROOF = new Map<string, number>();
 /** TEST ONLY: the first block a test chain makes by the proof rules */
 export function testProofFrom(chain: string, height: number | null) { if (height === null) TEST_PROOF.delete(chain); else TEST_PROOF.set(chain, height); }
@@ -129,7 +131,7 @@ export const instantLeft = (s: State) => waitOver(s.chain) - (s.heart!.inst && s
 export function instantUse(s: State, usd: number) { if (waitOver(s.chain) !== Infinity) s.heart!.inst = [s.heart!.day[0], waitOver(s.chain) - instantLeft(s) + usd]; }
 /** THE LAST RULES (from block futureFrom): the mathematics new things need, priced by the time it takes; a block full of work raises the
     fee as a block full of bytes does; and a key no quantum computer breaks. After these nothing new needs the node changed. */
-const FUTURE_FROM: Record<string, number> = { 'dznye-mainnet': 9721, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // as soon as possible (23 Nov 2026, live height 9707): every node runs this code before it
+const FUTURE_FROM: Record<string, number> = { 'dzy-mainnet': 2, 'dznye-mainnet': 9721, 'dznye-raffle-trial': 2, 'dznye-swarm-trial': 2 }; // as soon as possible (23 Nov 2026, live height 9707): every node runs this code before it
 const TEST_FUTURE = new Map<string, number>();
 /** TEST ONLY: the first block a test chain makes by the last rules */
 export function testFutureFrom(chain: string, height: number | null) { if (height === null) TEST_FUTURE.delete(chain); else TEST_FUTURE.set(chain, height); }
@@ -176,8 +178,8 @@ export const payPrice = (s: State) => (s.heart ? Math.min(spotPrice(s), Math.max
 /** a chain minute passed: the average moves a sixtieth of the way */
 export function priceMinute(s: State) { const h = s.heart!, d = spotPrice(s) * 1000 - h.avg; h.avg += Math.trunc(d / HEART.averageMinutes) || Math.sign(d); }
 /** where the new curve starts, so that it goes on exactly from the price of the moment */
-function startOf(sold: bigint): number {
-	const now = salePrice(V2, sold);
+function startOf(sold: bigint, least = 0): number {
+	const cur = salePrice(V2, sold), now = cur > B(least) ? cur : B(least); // a genesis backing's floor, if higher (startHeart)
 	let lo = 1n, hi = now;
 	while (lo < hi) { const m = (lo + hi) / 2n; if (salePrice({ ...V2, saleStart: m, saleDouble: HEART.priceDouble }, sold) >= now) hi = m; else lo = m + 1n; }
 	return N(lo);
@@ -207,7 +209,9 @@ export function takeBacking(s: State, coin: string, pot: number, pay: number): {
 export function startHeart(s: State, height: number, time: number) {
 	if (s.heart || !s.sun || height + 1 < heartFrom(s.chain)) return;
 	const anchors = (TEST_ANCHORS.get(s.chain) ?? (own(ANCHORS, s.chain) ? ANCHORS[s.chain] : s.validators)).slice().sort(), served = Math.min(HEART.fullHours * 1000, Math.max(1000, s.started ? Math.floor((time - s.started) / 3_600) : 1000));
-	s.heart = { from: height + 1, anchors, least: 0, grants: 0, dev: {}, coin: { v: {}, l: {}, g: {}, k: {} }, props: {}, size: HEART.sizeStart, can: HEART.sizeStart, p0: startOf(B(s.sun.sold)), avg: spotPrice(s) * 1000, out: {}, day: dayOf(s), hold: 0, owe: { v: 0, l: 0, g: 0, k: 0, b: 0 } };
+	s.heart = { from: height + 1, anchors, least: 0, grants: 0, dev: {}, coin: { v: {}, l: {}, g: {}, k: {} }, props: {}, size: HEART.sizeStart, can: HEART.sizeStart, p0: 0, avg: spotPrice(s) * 1000, out: {}, day: dayOf(s), hold: 0, owe: { v: 0, l: 0, g: 0, k: 0, b: 0 } };
+	const bk = s.sun.backing, least = bk ? N((B(bk.usd) * 1_000_000n * V2_UNIT + B(bk.dzy) - 1n) / B(bk.dzy)) : 0; // a genesis backing's floor, in millionths of a dollar per DZY
+	s.heart.p0 = startOf(B(s.sun.sold), least); if (least) s.heart.avg = spotPrice(s) * 1000; // the curve goes on from the price of the moment (avg: the old curve's price, unless a floor lifts it)
 	for (const k of keysOf(s.nodes ?? {})) s.nodes![k] = { ...s.nodes![k], on: HOUR, ch: chainHour(s) }; // everyone whose node has checked in before starts with an hour
 	for (const a of anchors) (s.nodes ??= {})[a] = { ...(own(s.nodes, a) ? s.nodes[a] : { at: time }), on: served, ch: chainHour(s) };
 	delete s.crew; // drawn again at once, by the new rules
@@ -297,7 +301,10 @@ function limited(s: State, cands: string[], open: boolean): { trusted: [string, 
 	const anchors = new Set(s.heart!.anchors), trusted: [string, bigint][] = [];
 	let fresh: [string, bigint][] = [];
 	for (const a of cands) {
-		const p = stakeTime(s, a), ok = open ? isProven(s, a) : anchors.has(a);
+		// returnOn chains (dzy-mainnet): an anchor (one of the owner's own nodes) has its stake as its say, not stake x time. Time
+		// guards against outsiders buying a say; between the owner's own nodes it only meant that a node which missed a few
+		// turns on a young chain fell to nothing, and the chain then hung on the one node left with a say (5 Dec 2026)
+		const p = returnOn(s) && anchors.has(a) ? B(Math.max(1, Math.floor(weightOf(s, a) / DZY))) : stakeTime(s, a), ok = open ? isProven(s, a) : anchors.has(a);
 		if (ok) trusted.push([a, p > 0n ? p : 1n]); else fresh.push([a, p]);
 	}
 	const T = trusted.reduce((n, [, p]) => n + p, 0n), U = fresh.reduce((n, [, p]) => n + p, 0n);
@@ -391,7 +398,12 @@ export function turnWithout(validators: readonly string[], power: Record<string,
 /** a validator missed its turn: a day of its hours, at most half of them (one slow moment does not put a newcomer out) */
 export function missed(s: State, a: string) {
 	if (!s.nodes || !own(s.nodes, a)) return;
-	const n = s.nodes[a]; s.nodes[a] = { ...n, on: Math.max(Math.floor((n.on ?? 0) / 2), (n.on ?? 0) - (s.heart!.sec ? TIME.miss : HEART.missCost * HOUR)) };
+	const n = s.nodes[a], on = n.on ?? 0;
+	// returnOn chains (dzy-mainnet): an hour, at most an eighth. The bench (three misses) is what takes a dead node out; a day
+	// each (at most half) left a node back after a short outage with an eighth of its say on a young chain, too little to help
+	// the others past two thirds should another node stop
+	if (returnOn(s)) { s.nodes[a] = { ...n, on: Math.max(on - Math.floor(on / 8), on - (s.heart!.sec ? 3_600 : HOUR)) }; return; }
+	s.nodes[a] = { ...n, on: Math.max(Math.floor(on / 2), on - (s.heart!.sec ? TIME.miss : HEART.missCost * HOUR)) };
 }
 /** may this key be benched? Not an anchor, while the anchors still carry the chain */
 export const benchable = (s: State, a: string) => !!s.heart!.open || !s.heart!.anchors.includes(a);

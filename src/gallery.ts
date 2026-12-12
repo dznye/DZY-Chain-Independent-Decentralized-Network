@@ -5,7 +5,7 @@
 //   rate/*   { s, i, r }   someone's rating: r is 1 to 4 shards (dznye.com's own rating), one counted for each account
 //   report/* { s, i, why } someone asks for a look; reportsHide different accounts take a piece out of the list
 //   hidden/* (written by @dzy only) { s, i? } taken down: one piece, or everything of that maker; { s, i, ok: 1 } looked at, stays
-import { itemNft, itemOf, resaleBps, RULES, RESALE, type State } from './ledger.ts';
+import { feeTo, itemNft, itemOf, resaleBps, RULES, RESALE, type State } from './ledger.ts';
 
 export const GALLERY = Object.freeze({ max: 500, reportsHide: 5, week: 7 * 86_400_000 });
 /** what is shown, by kind; memberships, chats and services are not art and stay on their maker's page */
@@ -54,7 +54,7 @@ export function gallery(s: State, now: number, all = false): Piece[] {
 			const m = rates.get(id) ?? new Map(); rates.set(id, m);
 			if ((m.get(writer)?.at ?? -1) <= rec[k].at) m.set(writer, { r: v.r as number, at: rec[k].at });
 		} else if (space === 'report') (reports.get(id) ?? reports.set(id, new Set()).get(id)!).add(writer);
-		else if (space === 'hidden' && writer === RULES.saleFeeTo) { if (v.ok === 1) cleared.add(id); else hid.add(v.i === undefined ? `${v.s}/` : id); }
+		else if (space === 'hidden' && writer === feeTo(s.chain)) { if (v.ok === 1) cleared.add(id); else hid.add(v.i === undefined ? `${v.s}/` : id); }
 	}
 	// bought or resold in the last week, by piece; the asks, by piece
 	const recent = new Map<string, number>(), asks = new Map<string, { owner: string; usd: number; ed: number }[]>();

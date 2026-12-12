@@ -73,6 +73,35 @@ export async function sign(secret: string, message: string): Promise<string> {
 	return hex(new Uint8Array(await crypto.subtle.sign(ED, key, enc.encode(message))));
 }
 
+/* Hidden keys (ledger.ts hkOn): a key line is ONE 32-byte secret (`line`); its key number n is an Ed25519 key made from
+   HMAC-SHA-256(line, 'dzy-hk:' + n). The chain keeps only fingerprints (sha256('dzy-fp:' + public key)); the line's address is
+   the fingerprint of key 0. Nothing but the line secret needs keeping: every key comes back from it. */
+const PKCS8_ED = '302e020100300506032b657004220420';
+export async function lineKey(line: string, n: number): Promise<{ pub: string; secret: string }> {
+	if (!/^[0-9a-f]{64}$/.test(line) || !Number.isSafeInteger(n) || n < 0) throw new Error('bad key line');
+	const h = await crypto.subtle.importKey('raw', unhex(line), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+	const secret = PKCS8_ED + hex(new Uint8Array(await crypto.subtle.sign('HMAC', h, enc.encode('dzy-hk:' + n))));
+	const k = await crypto.subtle.importKey('pkcs8', unhex(secret), ED, true, ['sign']);
+	const jwk = (await crypto.subtle.exportKey('jwk', k)) as JsonWebKey;
+	const pub = hex(Uint8Array.from(atob((jwk.x as string).replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
+	return { pub, secret };
+}
+/** the fingerprint the chain keeps for a public key */
+export const keyPrint = (pub: string) => sha256('dzy-fp:' + pub);
+/** a key line's address: the fingerprint of its key 0 */
+export const lineAddress = async (line: string) => keyPrint((await lineKey(line, 0)).pub);
+/** a new key line: its secret (keep it like a key) and its address */
+export async function newLine(): Promise<{ address: string; line: string }> {
+	const line = hex(crypto.getRandomValues(new Uint8Array(32)));
+	return { line, address: await lineAddress(line) };
+}
+/** which key number of `line` the chain expects now: the first from `from` whose fingerprint is `fp` (a device line keeps no
+    count on the chain; a main line's count comes from the account, hk.n) */
+export async function lineFind(line: string, fp: string, from = 0, most = 100_000): Promise<number> {
+	for (let n = from; n < from + most; n++) if ((await keyPrint((await lineKey(line, n)).pub)) === fp) return n;
+	throw new Error('this key line has no key the chain is waiting for');
+}
+
 /** SHA-256 of raw bytes given as hex, as hex. The same hash Bitcoin script (OP_SHA256), Ethereum (the sha256
     precompile) and Solana programs compute, so one secret can unlock locks on all of them. */
 export async function sha256Bytes(bytesHex: string): Promise<string> {

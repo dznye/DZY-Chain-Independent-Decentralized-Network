@@ -14,9 +14,12 @@
      16 characters from a 32-letter alphabet with no look-alikes (80 bits): even 10^21 guesses (a sextillion) would try
      under a thousandth of them, each one forced to cost scrypt's memory and time.
    What it cannot stop: someone who learns the PIN and gets the file, malware on the device, or a fake site. And the
-   chain's signatures (Ed25519, like Solana's and most chains') are not quantum-resistant; that is a chain-wide matter.
+   chain's signatures (Ed25519, like Solana's and most chains') are not quantum-resistant; on a chain with hidden keys
+   (deriveHidden) the chain never holds a public key at rest, only the fingerprint of the next one.
 
    Plain JavaScript with WebCrypto only, so the same code runs in the wallet and in Node, and Node's own scrypt checks it. */
+
+import { lineAddress } from './crypto.ts';
 
 const te = new TextEncoder(), td = new TextDecoder();
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -184,6 +187,12 @@ export async function deriveSecp(master: string, purpose: string, n = 0): Promis
 		const s = BigInt('0x' + await deriveSeed(master, purpose, n * 1000 + i)); // in the rare case it is out of range, the next
 		if (s > 0n && s < SECP_N) return s.toString(16).padStart(64, '0');
 	}
+}
+/** the Dznye key line of wallet n, for a chain with hidden keys (ledger.ts hkOn): one 32-byte secret from the master, every
+    key of it made again from it (crypto.ts lineKey); the address is its first key's fingerprint, so no public key is shown */
+export async function deriveHidden(master: string, n = 0): Promise<{ address: string; line: string }> {
+	const line = await deriveSeed(master, 'dzyline', n);
+	return { address: await lineAddress(line), line };
 }
 /** the Dznye key (also its Solana address) of wallet : an Ed25519 key from its 32-byte seed, in the chain's own key format */
 export async function deriveDznye(master: string, n = 0): Promise<{ address: string; secret: string }> {

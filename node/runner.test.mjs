@@ -16,7 +16,7 @@ const lead = await startNode({ port: 0, validator: v, blockMs: 100, sun: { chain
 const client = new Client(lead.url), dir = mkdtempSync(join(tmpdir(), 'dznye-runner-'));
 const until = async (what, cond, ms = 40_000) => { const end = Date.now() + ms; for (;;) { if (await cond().catch(() => false)) return; if (Date.now() > end) throw new Error('timed out waiting for: ' + what); await new Promise((r) => setTimeout(r, 300)); } };
 let log = '';
-const runner = spawn(process.execPath, ['--no-warnings', new URL('./runner.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--data', dir, '--port', '0', '--payout', owner.address], { env: { ...process.env, DZNYE_API: lead.url, RUNNER_EVERY_MS: '700' } });
+const runner = spawn(process.execPath, ['--no-warnings', new URL('./runner.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'), '--data', dir, '--port', '0', '--payout', owner.address], { env: { ...process.env, DZNYE_API: lead.url, RUNNER_EVERY_MS: '700', DZNYE_REST: '0' } });
 runner.stdout.on('data', (d) => { log += d; }); runner.stderr.on('data', (d) => { log += d; });
 
 let pass = 0;

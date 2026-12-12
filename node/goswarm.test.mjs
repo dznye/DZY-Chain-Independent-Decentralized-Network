@@ -96,8 +96,13 @@ try {
 		leader = await start({ dataDir: leaderDir, port: lp, sun, swarmMode: true, peers: [fUrl], maker: makerCfg, publicUrl: lUrl, blockMs: 50, watchMs: 500, allowLocalPeers: true });
 		await until('the payment final on both', async () => { for (const u of [lUrl, fUrl]) { const s = new Set((await get(u, '/blocks?from=1&limit=1000')).blocks.flatMap((b) => b.txs.map((x) => x.sig))); if (!s.has(tx.sig)) return false; } return true; }, 120_000);
 		const [a, b] = await Promise.all([lUrl, fUrl].map((u) => get(u, '/blocks?from=1&limit=1000')));
-		const k = Math.min(a.blocks.length, b.blocks.length);
-		assert.deepEqual(a.blocks.slice(0, k).map((x) => x.stateRoot), b.blocks.slice(0, k).map((x) => x.stateRoot), 'the two nodes stored different final blocks');
+		// each started from a snapshot at its own block, so their stored blocks start at different heights: compare by height
+		const roots = new Map(b.blocks.map((x) => [x.height, x.stateRoot])), both = a.blocks.filter((x) => roots.has(x.height)), k = both.length;
+		assert.ok(k > 10, `only ${k} final blocks held by both`);
+		const bad = both.find((x) => x.stateRoot !== roots.get(x.height));
+		if (bad) { const other = b.blocks.find((x) => x.height === bad.height), brief = (x) => x && ({ height: x.height, prev: x.prev?.slice(0, 12), time: x.time, maker: (x.maker ?? x.proposer ?? '').slice(0, 12), txs: x.txs.map((t) => t.type), root: x.stateRoot.slice(0, 12) });
+			console.error('first difference', JSON.stringify({ leader: brief(bad), standby: brief(other), leaderNext: brief(a.blocks.find((x) => x.height === bad.height + 1)), standbyPrev: brief(b.blocks.find((x) => x.height === bad.height - 1)), leaderFrom: a.blocks[0]?.height, standbyFrom: b.blocks[0]?.height }, null, 1)); }
+		assert.deepEqual(both.map((x) => x.stateRoot), both.map((x) => roots.get(x.height)), 'the two nodes stored different final blocks');
 		return `standby made block ${best.best.height} alone; ${k} final blocks agree after the leader came back`;
 	});
 	console.log(`\n${pass} tests passed`);

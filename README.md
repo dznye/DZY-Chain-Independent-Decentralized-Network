@@ -50,12 +50,33 @@ you value out, and those DZY wait to be bought again.
   converted first, in your own wallet, into a coin on the list.
 - **Coins that can fall** count 1% under their price, and one such coin may be at most 40% of the reserve, so a crash in one
   coin cannot drain the others.
-- **Founder allocation.** The founder account (`@dzy`) holds 600,000 DZY (5% of the 12,000,000), set aside before launch: the 8,500 it
-  bought, plus 591,500 moved once, at block 30,300, from the unsold pool of the sale. Nothing is made (nobody can mint or pay
+- **Founder allocation.** The founder account (`@dzy`) holds 480,000 DZY (4% of the 12,000,000), set aside at launch: the 8,500 it
+  bought in genesis, plus 471,500 moved once, at block 2, from the unsold pool of the sale. Nothing is made (nobody can mint or pay
   from the treasury), and this account's DZY cannot be sold into the reserve, so it cannot take the dollars buyers pay in. It is
-  one account, public on the chain: `6653763632eb15f0e36df4f6710722e95ac555939df956aac01f1cf8f9341ac4`.
+  one account, public on the chain.
+- **Company backing.** The genesis block records $100,000 of company backing behind the founder's 480,000 DZY: a floor of
+  about $0.208 per DZY. It is written into the first block for good, so anyone can read it. It is a commitment: the reserve
+  counts dollars only as they arrive, and every arrival is public on the chain.
 - **No personal contracts.** No locks, no loans, nothing that freezes DZY in one person's name. Locks made before
   block 28,975 were closed into the reserve at that block, their DZY back to their owners.
+
+## Keys nobody can work out from the chain
+
+- **Hidden keys.** The chain never holds an account's public key at rest, only a fingerprint (SHA-256) of the key that
+  signs next. Your address is the fingerprint of your first key. Each payment shows its key once and names the next
+  fingerprint; that key is then retired and can sign nothing more. A quantum computer has nothing to work on while an
+  account rests; a key it sees in a payment is already retired once the payment is final, seconds later.
+- **One backup.** Every key comes from your wallet's master secret, sealed by your PIN (scrypt and AES-256), so there is
+  nothing new to keep. Your name (`@you`) is how people pay you.
+- **Second devices and agents** are fingerprints too, and turn over the same way. An **app key** (named on the chain)
+  proves who you are to apps and sites and pays on Solana; it moves no DZY.
+- **Names and apps carry on.** Everyone registers their own name afresh (nothing was copied from the old chain): 4 or
+  more letters as before, 1 to 3 letters as pro names. Apps and coin layers work as before: your own withdrawal from a
+  layer is signed by your hidden key, and a step a layer's operator proves for you carries your app key's signature, so
+  set an app key before you use a layer. The network's fee account (@dzy) is the founder's key line.
+- **Honest limits.** In the seconds between sending and final, the shown key is exposed; no chain avoids that. Node
+  hand keys (they check nodes in and do chores, holding nothing) and the Ethereum-side vaults use ordinary keys.
+  Co-signed accounts and payment channels are not on this chain yet.
 
 ## How the network runs
 

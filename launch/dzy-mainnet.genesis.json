@@ -1,0 +1,24 @@
+{
+	"sun": {
+		"chain": "dzy-mainnet",
+		"time": 1796479889533,
+		"validators": [
+			"4e63b698c7d3927ab60897597450de2fbe82942cea8d074314bc52893a0f006f"
+		],
+		"sales": [
+			{
+				"to": "222591fa568f8a589315d179f596ea67875fdad991b1d71947c9c3508d1ec434",
+				"units": 850000000000,
+				"paid": 1000000000,
+				"proof": "fiat: the founding purchase, 8,500 DZY for 1,000 US dollars, paid by the founder for the first validator node, 2026-11-16"
+			}
+		],
+		"backing": {
+			"usd": 100000,
+			"dzy": 48000000000000,
+			"by": "Dznye",
+			"note": "company backing behind the founder 480,000 DZY (4% of supply); paid into the reserve as it arrives"
+		}
+	},
+	"hash": "2cc6d340146af5fa2d2c300ab02f0e085365a13da956ac36e1ca367e10284239"
+}

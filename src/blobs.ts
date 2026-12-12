@@ -83,7 +83,7 @@ export const lookUsd = (bytes: number) => Math.max(1_000, bytes * BLOB.lookUsd);
    can look good on today's screens), and making an NFT costs $0.01 in DZY instead of 1 DZY (the room it takes is paid by its
    file; the fee only stops spam, and in dollars it never grows with DZY's price). Before that block nothing changes. */
 export const NFT_UP = Object.freeze({ lookMax: 32_768, block: 4_096, lookBlockUsd: 1_000, nftUsd: 10_000, maxMonths: 1_200 }); // a look: $0.001 each 4 KB, once
-const NFT_UP_FROM: Record<string, number> = { 'dznye-mainnet': 13982 }; // live height 13977 when set, 25 Nov 2026
+const NFT_UP_FROM: Record<string, number> = { 'dzy-mainnet': 1, 'dznye-mainnet': 13982 }; // live height 13977 when set, 25 Nov 2026
 const TEST_NFT_UP = new Map<string, number>();
 /** TEST ONLY: the block a test chain takes the NFT upgrade from (null: back to the rule) */
 export function testNftUpFrom(chain: string, height: number | null) { if (height === null) TEST_NFT_UP.delete(chain); else TEST_NFT_UP.set(chain, height); }

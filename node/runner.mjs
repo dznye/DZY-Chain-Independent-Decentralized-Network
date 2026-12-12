@@ -14,18 +14,24 @@
 //   - with --payout, sends what it earns beyond its stake to your wallet once a day;
 //   - the vault helper (vaultwatch.mjs; --no-vaults turns it off): reads the exchange vaults' payments from this
 //     connection and names them to the validators, who check each one on its own chain. No key is used for it.
+//   - rests when unused: nobody reading this node for 10 minutes → it copies the chain every 5 minutes, not every 20 s
+//     (someone reading it wakes it at once; DZNYE_REST=0 turns resting off);
 //   - with --public-url (or DZNYE_PUBLIC_URL), announces that address: the node vouches for itself with its own staked key
 //     (as a validator's node does), so the chain's /peers lists it while the key has the crew minimum staked.
+//   - with --owner <your wallet address or @name> (or DZNYE_OWNER), on a chain with hidden keys (dzy-mainnet): it runs in
+//     the swarm like the chain's own nodes. It makes its own keys (kept in its folder; no wallet key is ever on it), asks for
+//     a license, and once your wallet licenses it (Me > Help run the chain > License your node, with its --public-url) it
+//     makes blocks in turn and is paid each chain day, straight to your wallet. Without --owner it keeps and checks a copy.
 // Settings: --data <folder> (default: ~/.dznye-node), --port 8787, --log <file>, --public-url <address>, DZNYE_API (default https://api.dznye.com).
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { newKey, sign } from '../src/crypto.ts';
 import { volunteerMessage } from '../src/ledger.ts';
 import { Client } from '../src/client.ts';
 import { startNode } from './server.mjs';
 import { watchVaults } from './vaultwatch.mjs';
+import { liveGenesis } from '../launch/live.mjs';
 
 const DZY = 100_000_000, KEEP = DZY / 100; // 0.01 DZY stays unstaked, for fees
 const arg = (name) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : undefined; };
@@ -53,7 +59,7 @@ async function run() {
 // a new block about once a minute: asking every 20 seconds keeps up, and spares the chain's API (every 2 seconds was 43,000 requests a day)
 // the chain's starting settings from the file shipped with this code (its hash is checked against them on every start),
 // so the node starts from its own copy even when the API does not answer (and serves that copy at 127.0.0.1:8787)
-const genesisFile = API === 'https://api.dznye.com' && existsSync(new URL('../launch/dznye-mainnet.genesis.json', import.meta.url)) ? fileURLToPath(new URL('../launch/dznye-mainnet.genesis.json', import.meta.url)) : undefined;
+const genesisFile = API === 'https://api.dznye.com' ? liveGenesis()?.path : undefined; // the live chain's (chain/launch/live.mjs)
 // a public address: other nodes and wallets can read from this node; it vouches for itself with its own staked key
 const publicUrl = (arg('public-url') ?? process.env.DZNYE_PUBLIC_URL ?? '').replace(/\/+$/, '') || undefined;
 let operator;
@@ -84,8 +90,28 @@ if (genesisFile && !process.argv.includes('--full') && !existsSync(join(home, 'd
 		say(`starting from block ${snap.height.toLocaleString('en-US')}, which ${WITNESS} also holds`);
 	} catch (e) { say(`checking every block from the first (a quick start was not possible: ${e.message})`); }
 }
-const node = await startNode({ ...quick, follow: API, genesisFile, followMs: Number(process.env.FOLLOW_MS) || 20_000, dataDir: join(home, 'data'), port: Number(arg('port') ?? process.env.PORT ?? 8787), host: '127.0.0.1', checker: key, ...(publicUrl && operator ? { publicUrl, operator } : {}) });
+// dzy-mainnet signs with hidden keys only: this node's own plain key can stake nothing there. It earns as a licensed node of
+// its owner's wallet instead (--owner), in the swarm with the chain's other nodes
+const info0 = await client.info().catch(() => null), hidden = !!info0?.hiddenKeys, ownerArg = arg('owner') ?? process.env.DZNYE_OWNER;
+let owner = null, swarm = {};
+if (ownerArg) {
+	owner = /^[0-9a-f]{64}$/.test(ownerArg) ? ownerArg : await client.whoIs(ownerArg).catch(() => null);
+	if (!owner) { say(`--owner ${ownerArg}: no such wallet (or the chain is not answering); start again when it is`); process.exit(1); }
+	if (!hidden) say('--owner is for a chain with hidden keys (dzy-mainnet); this one stakes with the node’s own key: ignored');
+	else {
+		const peers = Object.values((await client.get('/nodes').catch(() => ({}))).nodes ?? {}).map((n) => n.url).filter((u) => typeof u === 'string' && /^https:\/\//.test(u) && u !== publicUrl);
+		if (!peers.length) { say('the chain lists no nodes to join right now; start again in a few minutes'); process.exit(1); }
+		// looks as the chain's own Cloudflare nodes do: every 5 minutes when nothing is happening (sooner when a payment or a block
+		// comes, and at its own turn), not every 2 s. Each look asks a peer how far it is, and the peers are the chain's
+		// Cloudflare nodes, which share a free plan's daily requests: a home node looking every 2 s used about 43,000 of
+		// them a day (live, 9 to 11 Dec 2026, every node out of requests by the afternoon). DZNYE_SWARM_IDLE_MS to change it.
+		swarm = { swarmMode: true, peers, maker: { address: owner, node: '', hand: { address: '', secret: '' } }, ...(publicUrl ? { publicUrl } : {}), swarmTickMs: 1_500, swarmIdleMs: Math.max(2_000, Number(process.env.DZNYE_SWARM_IDLE_MS) || 300_000) };
+	}
+}
+const node = await startNode({ ...quick, ...(swarm.swarmMode ? swarm : { follow: API }), genesisFile, followMs: Number(process.env.FOLLOW_MS) || 20_000, rest: process.env.DZNYE_REST === '0' ? null : {}, dataDir: join(home, 'data'), port: Number(arg('port') ?? process.env.PORT ?? 8787), host: '127.0.0.1', checker: key, ...(publicUrl && operator ? { publicUrl, operator } : {}) });
 say(`Dznye node running. Keep this computer on and online; nothing else to do.`);
+if (swarm.swarmMode) say(publicUrl ? `in the swarm for ${owner}: license it from that wallet (Me > Help run the chain > License your node) with the address ${publicUrl}` : `in the swarm for ${owner}: give it a public address (--public-url, e.g. a Cloudflare Tunnel) so your wallet can license it and others can reach it`);
+else if (hidden) say('this chain signs with hidden keys: to earn, start this node with --owner <your wallet address or @name> and license it from that wallet');
 say(`Its address: ${key.address}`);
 if (!process.argv.includes('--no-vaults')) { watchVaults({ api: API, dataDir: home, say: (t) => say('vaults: ' + t), doubt: (id) => client.send(key, 'x.doubt', { id }) }); say('vault helper on: payments into the exchange vaults are named to the chain from this connection'); }
 
@@ -95,6 +121,7 @@ if (payout) payTo = /^[0-9a-f]{64}$/.test(payout) ? payout : await client.whoIs(
 if (payout && !payTo) say(`--payout ${payout}: not found right now (is the chain answering?); asked again at each look`);
 
 async function look() {
+	if (hidden) { const s = node.core.followed ?? node.core.state; if (node.core.alert) return say(`ALERT: ${node.core.alert}`); if (s) say(`block ${Number(s.height).toLocaleString('en-US')} checked${swarm.swarmMode ? ' · in the swarm' : ''}`); return; } // (a plain key stakes and sends nothing here: the owner's wallet does)
 	if (payout && !payTo) payTo = /^[0-9a-f]{64}$/.test(payout) ? payout : await client.whoIs(payout).catch(() => null); // a name not found at start (the chain was down): try again
 	const a = await client.account(key.address).catch(() => null);
 	if (!a) return say('the chain is not answering right now; trying again in a minute');

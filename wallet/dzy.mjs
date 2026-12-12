@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Client, fromParts, toParts } from '../src/client.ts';
-import { deriveDznye, deriveSecp, isSafeFile, makePin, newMaster, openSafe, pinProblem, sealSafe } from '../src/safe.ts';
+import { deriveDznye, deriveHidden, deriveSecp, isSafeFile, makePin, newMaster, openSafe, pinProblem, sealSafe } from '../src/safe.ts';
 import { evmAddressOf, signEvmTx } from '../src/evmsign.ts';
 import { EVM, anyRpc } from '../src/evm.ts';
 import { buildMessage, onCurve, solanaOf, wire, SOLANA_NODES } from '../src/solana.ts';
@@ -37,8 +37,10 @@ const HELP = `dzy: the DZY wallet
   dzy name <name>              take a name (6+ characters, free with the starter credit)
   dzy grants [vote <id> yes|no]  the contributors' fund (a tenth of every fee) and its proposals; vote with stake
   dzy node [--payout @name]   run a node on this computer: it checks the chain and earns while it is on
+                               (--owner @name --public-url <https address>: a block maker, licensed from your wallet)
   dzy backup                   where your backup file is (keep a copy somewhere else, with your PIN written down)
 
+  --wallet <n> (or DZY_WALLET) uses wallet n of the same backup, 1 to 20, as the web wallet and the extension do (1 when unset).
   --yes skips "are you sure". DZY_PIN, DZY_HOME, DZY_API (default https://api.dznye.com) are read from the environment.`;
 
 const DZY = 100_000_000;
@@ -46,6 +48,18 @@ const args = process.argv.slice(2), words = args.filter((a, i) => !a.startsWith(
 const flag = (n, d) => { const i = args.indexOf('--' + n); return i >= 0 ? (args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : true) : d; };
 const HOME = process.env.DZY_HOME ?? join(homedir(), '.dzy'), SAFE = join(HOME, 'wallet.json'), PUB = join(HOME, 'addresses.json');
 const api = new Client(process.env.DZY_API ?? 'https://api.dznye.com');
+/* Hidden keys (the chain's rule, GET / hiddenKeys): the DZY account is a key line from the master, and the chain holds only
+   the next key's fingerprint. The plain key of the same master stays the Solana key and the account's app key. */
+let hiddenChain = null;
+const isHidden = async () => (hiddenChain ??= await api.info().then((i) => !!i.hiddenKeys).catch(() => false));
+/* One backup holds many wallets (1 to 20, the web wallet's and the extension's "Wallet n"): each is its own key line, Solana
+   key and Ethereum key from the same master. The CLI uses wallet 1 unless told otherwise. */
+const WALLET = (() => { const w = flag('wallet', process.env.DZY_WALLET ?? '1'), n = Number(w); return Number.isInteger(n) && n >= 1 && n <= 20 ? n - 1 : null; })();
+async function dzyOf(master, n = WALLET ?? 0) {
+	const plain = await deriveDznye(master, n);
+	return (await isHidden()) ? { ...(await deriveHidden(master, n)), secret: plain.secret, sol: plain.address } : plain;
+}
+const ethOf = async (master, n = WALLET ?? 0) => deriveSecp(master, 'eth', n);
 class Stop extends Error {}
 const stop = (m) => { throw new Stop(m); };
 const out = (t = '') => console.log(t);
@@ -63,22 +77,25 @@ const sure = async (q) => flag('yes') || /^y(es)?$/i.test(await ask(q + ' (y/N) 
 const pin = async () => process.env.DZY_PIN ?? (await ask('PIN: ', true));
 
 /* ---------- the wallet: one sealed file, plus the public addresses (so looking needs no PIN) ---------- */
-const pub = () => { if (!existsSync(PUB)) stop('No wallet yet. Make one with `dzy new`, or `dzy open <backup file>`.'); return JSON.parse(readFileSync(PUB, 'utf8')); };
+const pubFile = () => { if (!existsSync(PUB)) stop('No wallet yet. Make one with `dzy new`, or `dzy open <backup file>`.'); return JSON.parse(readFileSync(PUB, 'utf8')); };
+// the addresses of the wallet in use: wallet 1's are the file itself, another's are kept under wallets[n] once it is opened
+const pub = () => { const f = pubFile(); return !WALLET ? f : (f.wallets?.[WALLET] ?? stop(`Wallet ${WALLET + 1} is not opened here yet: run \`dzy receive --wallet ${WALLET + 1}\` once (it asks for the PIN).`)); };
 async function keys(p) {
 	if (!existsSync(SAFE)) stop('No wallet yet. Make one with `dzy new`.');
 	let master;
 	try { master = await openSafe(JSON.parse(readFileSync(SAFE, 'utf8')), p ?? (await pin())); } catch { stop('Wrong PIN.'); }
-	const d = await deriveDznye(master), eth = await deriveSecp(master, 'eth', 0);
+	const d = await dzyOf(master), eth = await ethOf(master);
 	// the new lock opens a wallet for every PIN; here, next to your own addresses, a different one means a mistyped PIN
-	if (existsSync(PUB) && d.address !== pub().dznye) stop('That PIN opens a different wallet, not this one. Nothing was signed.');
+	if (existsSync(PUB) && (WALLET ? await dzyOf(master, 0) : d).address !== pubFile().dznye) stop('That PIN opens a different wallet, not this one. Nothing was signed.');
+	if (WALLET && existsSync(PUB)) { const f = pubFile(), ethAddress = evmAddressOf(BigInt('0x' + eth)); writeFileSync(PUB, JSON.stringify({ ...f, wallets: { ...f.wallets, [WALLET]: { dznye: d.address, solana: solanaOf(d.sol ?? d.address), eth: ethAddress } } }, null, '\t') + '\n'); }
 	return { dz: d, eth: BigInt('0x' + eth), ethAddress: evmAddressOf(BigInt('0x' + eth)) };
 }
 async function keep(file, master, p) {
 	mkdirSync(HOME, { recursive: true });
-	const d = await deriveDznye(master), eth = evmAddressOf(BigInt('0x' + (await deriveSecp(master, 'eth', 0))));
+	const d = await dzyOf(master, 0), eth = evmAddressOf(BigInt('0x' + (await ethOf(master, 0)))); // the file keeps wallet 1's
 	writeFileSync(SAFE, JSON.stringify(file, null, '\t') + '\n');
 	try { chmodSync(SAFE, 0o600); } catch { /* Windows: it is in the user's own folder */ }
-	writeFileSync(PUB, JSON.stringify({ dznye: d.address, solana: solanaOf(d.address), eth }, null, '\t') + '\n');
+	writeFileSync(PUB, JSON.stringify({ dznye: d.address, solana: solanaOf(d.sol ?? d.address), eth }, null, '\t') + '\n');
 	void p;
 	return d;
 }
@@ -139,7 +156,7 @@ const C = {
 		if (made) p = makePin();
 		else { const why = pinProblem(p); if (why) stop(why); if (!process.env.DZY_PIN && (await ask('Once more: ', true)) !== p) stop('The two PINs are not the same.'); }
 		out('Making your wallet…');
-		const master = newMaster(), d = await deriveDznye(master);
+		const master = newMaster(), d = await dzyOf(master);
 		await keep(await sealSafe(master, p, d.address), master, p);
 		out(`\nYour DZY address: ${d.address}`);
 		if (made) out(`\nYour PIN: ${p}\nWrite it down now, somewhere safe. Nobody can reset it, not even us.`);
@@ -162,6 +179,7 @@ const C = {
 		if (!a?.name && !(a?.nonce > 0) && !Object.values(a?.balances ?? {}).some((n) => n > 0)) out('This wallet is new and empty. If you expected coins, the PIN may be a little different: run `dzy open` again.');
 	},
 	async receive() {
+		if (WALLET && !pubFile().wallets?.[WALLET]) await keys(); // another wallet of the backup: its addresses come from the PIN, once
 		const a = pub(), acct = await api.account(a.dznye).catch(() => null);
 		const show = (title, line, addr) => { out(`\n${title}\n${line}\n`); out(qr(addr)); out(addr); };
 		show('DZY', acct?.name ? `People can pay you at @${acct.name}, or this address:` : 'Your DZY address:', a.dznye);
@@ -209,7 +227,7 @@ const C = {
 		if (!(await sure(`Pay ${amountText} ${coin} into the vault on ${NET_NAMES[net]}?`))) stop('Nothing sent.');
 		const k = await keys(), me = k.dz.address;
 		if (net === 'sol') {
-			const from = solanaOf(me), rpc = solRpc();
+			const from = solanaOf(k.dz.sol ?? me), rpc = solRpc();
 			const ix = { program: vault, keys: [{ key: from, signer: true, writable: true }, { key: await pda([new TextEncoder().encode('vault')], vault), writable: true }, { key: '11111111111111111111111111111111' }], data: [1, ...Buffer.from(me, 'hex'), ...Buffer.from(w(units).slice(-16), 'hex').reverse()] };
 			const { value } = await rpc('getLatestBlockhash', [{ commitment: 'confirmed' }]), msg = buildMessage(from, [ix], value.blockhash);
 			const id = await rpc('sendTransaction', [wire(await signSol(k.dz.secret, msg), msg), { encoding: 'base64', preflightCommitment: 'confirmed' }]);
@@ -290,6 +308,7 @@ const C = {
 
 const cmd = words[0] ?? 'help';
 try {
+	if (WALLET === null) stop('--wallet takes a number from 1 to 20.');
 	if (!Object.hasOwn(C, cmd)) stop(`No command "${cmd}". Try \`dzy help\`.`);
 	await C[cmd]();
 } catch (e) { if (e instanceof Stop) { console.error(e.message); process.exitCode = 1; } else { console.error(e.message ?? e); process.exitCode = 1; } }

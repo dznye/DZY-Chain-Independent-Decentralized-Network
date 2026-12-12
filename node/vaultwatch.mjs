@@ -26,8 +26,8 @@ export function vaultsOf(exchange) {
 
 /** One look: for each vault, the new blocks since the last look (a few thousand at most), and every payment found named
     to the chain. `state` ({ net: next block }) is updated in place; returns how many payments were named. */
-export async function lookOnce({ api, state, rpcFor = (net) => eachInTurn(EVM[net].rpc.map(rpcOf)), post = postPaid, say = () => {} }) {
-	const ex = await (await fetch(api + '/exchange', { signal: AbortSignal.timeout(15_000) })).json();
+export async function lookOnce({ api, state, exchange = null, rpcFor = (net) => eachInTurn(EVM[net].rpc.map(rpcOf)), post = postPaid, say = () => {} }) {
+	const ex = exchange ?? await (await fetch(api + '/exchange', { signal: AbortSignal.timeout(15_000) })).json();
 	let named = 0;
 	for (const [net, vault] of Object.entries(vaultsOf(ex))) {
 		const rpc = rpcFor(net);
@@ -75,9 +75,17 @@ export function watchVaults({ api, dataDir, say = console.log, every = 60_000, d
 	let state = {};
 	try { if (existsSync(file)) state = JSON.parse(readFileSync(file, 'utf8')) ?? {}; } catch { state = {}; }
 	let busy = false; const guarded = new Set();
+	/* Few calls to the chain: the vault list (/exchange) changes rarely, so it is asked once every 30 minutes; payments
+	   waiting to be counted are only objected to after ten minutes, so they are looked at every 5. The vaults themselves
+	   are still read every minute, from the other chains' public nodes, so a payment is named as quickly as before. */
+	let ex = null, exAt = 0, guardAt = 0;
 	const tick = async () => {
 		if (busy) return; busy = true;
-		try { if (doubt) await guardOnce({ api, doubt, said: guarded, say }).catch(() => {}); await lookOnce({ api, state, say }); writeFileSync(file, JSON.stringify(state) + '\n'); }
+		try {
+			if (doubt && Date.now() - guardAt >= 5 * 60_000) { guardAt = Date.now(); await guardOnce({ api, doubt, said: guarded, say }).catch(() => {}); }
+			if (!ex || Date.now() - exAt >= 30 * 60_000) { ex = await (await fetch(api + '/exchange', { signal: AbortSignal.timeout(15_000) })).json(); exAt = Date.now(); }
+			await lookOnce({ api, state, exchange: ex, say }); writeFileSync(file, JSON.stringify(state) + '\n');
+		}
 		catch (e) { say(`vault helper: the chain did not answer (${String(e.message ?? e).slice(0, 60)})`); }
 		finally { busy = false; }
 	};

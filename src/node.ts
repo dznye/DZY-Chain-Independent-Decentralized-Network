@@ -7,7 +7,7 @@ import { layerRoot } from './zones.ts';
 import { txsMatch, blockHash, checkBlock, fewestSigners, roundOf, signVote, turns, weights, verifyBlock, voteMessage, type Block, type Proposed, type Signer, type VoteType } from './block.ts';
 import { Engine, type Memory, type Step } from './consensus.ts';
 import { canon, newKey, sign, solanaAddress, verify } from './crypto.ts';
-import { namesV2On, premiumNameUsd, indexView, NODE_DUTIES, raffleOn, regLive, regOf, txId, vaultSigners } from './ledger.ts';
+import { hkOn, namesV2On, premiumNameUsd, indexView, NODE_DUTIES, raffleOn, regLive, regOf, txId, vaultSigners, sparesOn, SPARES } from './ledger.ts';
 import { TicketBook } from './tickets.ts';
 import { Swarm, type SwarmIO, type SwarmMsg } from './swarm.ts';
 import { spotPrice } from './heart.ts';
@@ -16,7 +16,7 @@ import { depositEvm, depositSol, evmDepositsIn, evmFinalized, evmPaidIn, solDepo
 import type { SunGenesis } from './sun.ts';
 // @ts-ignore: plain JavaScript shared with the tested model
 import { rulesJson } from '../v2/rules.mjs';
-import { itemOf, usdCost, xLive, applyTx, nonceOf, loansOf, exchangeOn, exchangeVaults, exchangeVaultFrom, exchangeView, X_COINS, balanceOf, crewFrom, crewOn, genesis, isAddr, isCandidate, NATIVE, RULES, seatPrice, drawDue, SLEEP, sleepOn, volunteerMessage, streamView, recordOf, recordsOf, spaceRecords, signTx, xMemo, stateRoot, viewContract, type TxReport, supplyOf, type Account, type SignedVote, type State, type Tx, poolQuote, swapPlan, poolAverage, positionHealth, totalVoteWeight, voteWeight, partnerFreeLeft } from './ledger.ts';
+import { itemOf, usdCost, xLive, applyTx, nonceOf, loansOf, exchangeOn, exchangeVaults, exchangeVaultFrom, exchangeView, X_COINS, balanceOf, crewFrom, crewOn, genesis, isAddr, isCandidate, benchOver, NATIVE, RULES, seatPrice, drawDue, SLEEP, sleepOn, volunteerMessage, streamView, recordOf, recordsOf, spaceRecords, signTx, xMemo, stateRoot, viewContract, type TxReport, supplyOf, type Account, type SignedVote, type State, type Tx, poolQuote, swapPlan, poolAverage, positionHealth, totalVoteWeight, voteWeight, partnerFreeLeft } from './ledger.ts';
 import { Sequencer } from './sequencer.ts';
 import { decodeSigners, evmKeyOf, payoutId32, releaseCall, releaseFor, setSignersCall, signReleaseWith, signSignersWith, signSolRelease, solReleaseFor, sortSigs, SIGNERS_SELECTOR, vaultKeyOf } from './xrelease.ts';
 import { evmAddressOf } from './evmsign.ts';
@@ -64,6 +64,10 @@ export interface Store {
 	/** small named notes that must survive a restart (a validator's own votes) */
 	noteGet(key: string): string | null;
 	noteSet(key: string, value: string): void;
+	/** forget the notes whose keys run from `from` up to (not with) `below`; optional (notes that grow with the chain) */
+	noteDrop?(from: string, below: string): void;
+	/** a final block found by its hash (stored with it); optional: else a note per block says its height */
+	blockByHash?(hash: string): Block | null;
 	/** keep a block from before where this chain started here (node.ts backfill); optional */
 	fill?(block: Block): void;
 	/** write a kept block again without the files' bytes it no longer has to keep; optional */
@@ -97,7 +101,7 @@ export interface NodeConfig {
 	swarmHeartbeatMs?: number;
 	/** how often a swarm node looks while there is work (payments waiting, blocks not yet final), and while there is none.
 	    A host that pays by the wake-up (Cloudflare) sets these higher. Defaults: 250 ms and 2 s */
-	swarmTickMs?: number; swarmIdleMs?: number;
+	swarmTickMs?: number; swarmIdleMs?: number; /** a backup maker waits this much more per rank than the one drawn before it (swarm.ts turn) */ swarmBackupWaitMs?: number;
 	/* (a maker given no `node` secret and no hand secret makes its own on first start and keeps them in its storage: nobody
 	   handles them. GET /license shows what its owner approves from the wallet: node.register) */
 	blockBytes?: number; // the biggest block this node takes and can store (the Heart upgrade: declared when it checks in)
@@ -161,6 +165,7 @@ const HINT_PER_MINUTE = 10, MAX_HINTS = 1_000, HINT_LIFE = 24 * 3_600_000, SUN_L
 // personal deposit addresses (deposit.ts) this node watches: asks per address a minute, kept at once, kept for (from the
 // last ask), Ethereum-style chains looked at per minute, blocks per look (halved when a node refuses, regrown after),
 // Solana addresses per minute, Solana payments read per minute, named payments waiting to be read
+const LOOKING_FOR = 20 * 60_000, SWEEP_EVERY = 30 * 60_000; // resting vaults (xLooking)
 const WATCH_PER_MINUTE = 10, MAX_WATCH = 1_000, WATCH_LIFE = 30 * 24 * 3_600_000, DEP_CHAINS = 4, DEP_RANGE = 1_000, DEP_SOL = 3, DEP_SOL_READS = 6, MAX_DEP_TX = 200;
 type Buy = { net: string; token: string; amount: number; tx: string; to: string };
 const isPayId = (net: string, v: unknown): v is string => typeof v === 'string' && (net === 'sol' ? /^[1-9A-HJ-NP-Za-km-z]{32,100}$/.test(v) : /^0x[0-9a-fA-F]{64}$/.test(v));
@@ -324,6 +329,16 @@ export class NodeCore {
 				book = new TicketBook(mk.node, mk.bookSize, saved);
 				// the saved checkpoints must lead to the link the chain holds for this node now; else make the book again
 				if (saved && r && r.seed !== book.link(r.n)) book = new TicketBook(mk.node, mk.bookSize);
+				// a self-keying machine whose keys were retired (another machine of this account took over, or its spare was dropped):
+				// new keys of its own, so its owner can name it a spare again (a retired book or hand key never comes back)
+				// the same for a machine moved to another owner (MAKER_ADDRESS changed): its keys are another account's node's
+				const othersKeys = (k: string) => Object.entries(state.regs ?? {}).some(([a, x]) => a !== mk.address && (x.root === k || x.hand === k || x.spares?.some((y) => y.root === k || y.hand === k)));
+				if (selfKeyed && ((state.usedRegKeys ?? []).some((k) => k === book.root(0) || k === mk.hand.address) || othersKeys(book.root(0)) || othersKeys(mk.hand.address))) {
+					const b = new Uint8Array(32); crypto.getRandomValues(b);
+					const own = { node: Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''), hand: await newKey() };
+					this.store.noteSet('own-keys', JSON.stringify(own)); mk.node = own.node; mk.hand = own.hand;
+					book = new TicketBook(mk.node, mk.bookSize);
+				}
 				if (r && (r.seed !== book.link(r.n) || r.root !== book.root(r.n)) && !selfKeyed) { this.broken = 'This node secret is not the one the chain holds for that node (moved, or another secret)'; return; }
 				this.store.noteSet('ticket-book', JSON.stringify(book.saved()));
 			} catch (e) { this.broken = 'The node secret: ' + (e as Error).message; return; }
@@ -372,6 +387,7 @@ export class NodeCore {
 		if ((await stateRoot(state)) !== block.stateRoot) return 'the state is not the one that block fingerprints';
 		this.store.commit(block, state, 0);
 		this.store.noteSet('trusted', JSON.stringify({ height: block.height, hash: trust }));
+		this.store.noteSet('snapshot', JSON.stringify({ block, state })); // others can start from here too, before this node keeps a newer one
 		return '';
 	}
 	/* ------------------------------ the swarm ------------------------------ */
@@ -389,6 +405,7 @@ export class NodeCore {
 	private async vouchProblem(url: string, op: unknown): Promise<string> {
 		const o = op as { address?: unknown; sig?: unknown; signer?: unknown } | undefined;
 		if (!o || typeof o.address !== 'string' || !isAddr(o.address) || typeof o.sig !== 'string') return 'That node has no staked account vouching for it (OPERATOR and OPERATOR_SIG)';
+		if (hkOn(this.state)) return 'On this chain an account signs only with its hidden key (each key once), so it cannot vouch with a standing signature: run a licensed node (node.register) instead';
 		const key = o.signer === undefined ? o.address : typeof o.signer === 'string' && isAddr(o.signer) ? o.signer : '';
 		const a = Object.hasOwn(this.state.accounts, o.address) ? this.state.accounts[o.address] : undefined;
 		if (!key || (key === o.address ? a?.off : !a?.keys?.includes(key))) return 'That key cannot sign for that account';
@@ -516,7 +533,7 @@ export class NodeCore {
 	/** take a transaction for a coming block; must be called inside `one` */
 	private async accept(tx: Tx, relayed = false): Promise<string> {
 		if (this.halted) throw new Error(`This node stopped at block ${this.cfg.haltHeight} for a planned upgrade`);
-		if (this.sw) { await this.sw.onTx(tx); await this.flush(); await this.wake(this.cfg.swarmTickMs ?? 250); return txId(tx); } // the swarm: kept here, passed on, and a look soon
+		if (this.sw) { await this.sw.onTx(tx, relayed ? 'a peer' : undefined); await this.flush(); await this.wake(this.cfg.swarmTickMs ?? 250); return txId(tx); } // the swarm: kept here, passed on, and a look soon
 		const id = await this.seq!.submit(tx);
 		this.store.queueAdd(tx);
 		if (this.alone) { await this.wake(this.blockMs); return id; }
@@ -533,9 +550,9 @@ export class NodeCore {
 		const seq = this.seq;
 		await this.one(async () => {
 			if (!this.alone || this.halted) return;
-			// the raffle chain's switch-over: this account now runs a node started by contract, whose blocks need its ticket book.
-			// A validator node holding the account key has no book: it stops making blocks and the maker node takes over
-			if (!this.maker && raffleOn(seq.state, seq.state.height + 1) && regLive(seq.state, this.by!.address)) { this.handedOver = true; return; }
+			// the raffle chain's switch-over: a validator node holding a plain key has no ticket book. It stops making blocks once its
+			// own account runs a node started by contract, or once the draw holds only such nodes (on dzy-mainnet, at the first licence)
+			if (this.handsOver(seq.state)) { this.handedOver = true; return; }
 			const round = roundOf(seq.state, seq.state.height + 1, this.by!.address); // 0 with one validator; else the first that is its turn
 			const block = round < 0 ? null : await seq.produce(Date.now(), round);
 			if (!block) { // asleep: look again next minute (Bitcoin's headers, prices and payments are still watched for)
@@ -550,7 +567,13 @@ export class NodeCore {
 			if (part) { const still = new Set(seq.waitingTxs.map((t) => t.from + ':' + t.nonce)); for (const row of this.store.queueList()) if (!still.has(row.tx.from + ':' + row.tx.nonce)) this.store.queueDrop(row.seq); }
 			this.keepSnapshot(block, seq.state);
 			await this.after(); // the block may have changed who the validators are
+			if (this.handsOver(seq.state)) this.handedOver = true; // known at once, not only when the next block is due
 		});
+	}
+	private handsOver(s: State) { // its own account runs a licensed node; or licensed nodes are live and the draw has left this key out
+		if (this.maker || !raffleOn(s, s.height + 1)) return false;
+		const me = this.by!.address;
+		return regLive(s, me) || (!s.validators.includes(me) && Object.keys(s.regs ?? {}).some((a) => regLive(s, a)));
 	}
 
 	/* ------------------------------ several validators ------------------------------ */
@@ -871,6 +894,17 @@ export class NodeCore {
 	   Ethereum-style block, or a Solana transaction), and deposits this node already confirmed but the chain has not counted yet */
 	private xPriceLook = 0;
 	private xDepLook = 0;
+	/** Resting vaults: reading every vault's deposits is the one always-on cost of a validator (each look asks public nodes for
+	    up to 2,000 blocks of logs per chain). It runs while someone is on a crypto payment page (the page says so with
+	    POST /exchange/looking, again every few minutes while it stays open, and for 20 minutes after the last time), while a
+	    payout waits for its transaction, and while a vault is behind. Otherwise one sweep every 30 minutes keeps the cursor
+	    close, so a payment sent while nobody watched is still found. A payment a wallet names (POST /exchange/paid) is
+	    checked by its own receipt either way. */
+	private xLooking = 0;
+	private xSweep = 0;
+	private xBehind = new Set<string>();
+	/** someone is on a crypto payment page: read the vaults now and for the next 20 minutes */
+	looking(now: number): number { this.xLooking = now; this.xDepLook = 0; return now + LOOKING_FOR; }
 	private xCursor = new Map<string, number | string | undefined>();
 	private xSent = new Set<string>();
 	/** payments into a vault that a wallet told this node about (POST /exchange/paid): checked by their own receipts each
@@ -884,6 +918,7 @@ export class NodeCore {
 		if (this.xPaid.has(k)) return '';
 		if (this.xPaid.size >= 500) { const old = [...this.xPaid.entries()].sort((a, b) => a[1].at - b[1].at)[0]; this.xPaid.delete(old[0]); }
 		this.xPaid.set(k, { net, tx: tx.toLowerCase(), at: now });
+		this.looking(now);
 		return '';
 	}
 	/** what the watchers last did, shown in GET /exchange so anyone can see they are working (prices read, vaults read, the last error) */
@@ -947,6 +982,10 @@ export class NodeCore {
 			const said = await Promise.all(this.nodesOf(w.net).map(async (n) => { try { return await paymentThere(n.rpc, vault, w, id.slice(w.net.length + 1), this.cfg.xFinalDepth); } catch { return null; } }));
 			if (said.filter((x) => x === false).length >= 2 && !said.includes(true)) { this.xSent.add('drop:' + id); await send('x.drop', { id }).catch(() => this.xSent.delete('drop:' + id)); }
 		}
+		// resting: read the vaults only while someone is on a payment page, a payout waits, or a vault is behind; else a sweep every 30 minutes
+		const wanted = now - this.xLooking < LOOKING_FOR || Object.values(s.xpays ?? {}).some((p) => !p.tx) || this.xBehind.size > 0, sweep = !wanted && now - this.xSweep >= SWEEP_EVERY;
+		if (!wanted && !sweep) return;
+		if (sweep) this.xSweep = now;
 		for (const [net, vault] of Object.entries(exchangeVaults(s))) {
 			// reading a vault's deposits needs eth_getLogs, which some public nodes refuse ("limit exceeded" on every BNB
 			// Chain dataseed): only the nodes known to answer it, when any of them is in this validator's list
@@ -957,7 +996,7 @@ export class NodeCore {
 				let found: { deposits: FoundDeposit[]; released: { id32: string; tx: string }[] }, cursor: number | string | undefined;
 				if (net === 'sol') {
 					const r = await scanSolVault(node.rpc, vault, USDC_MINT, this.xCursor.get(net) as string | undefined, 50, 10, wdzyMint(s.chain));
-					found = r; cursor = r.next;
+					found = r; cursor = r.next; this.xBehind.delete(net);
 				} else {
 					const c = EVM[net];
 					if (!c) continue;
@@ -966,6 +1005,7 @@ export class NodeCore {
 					const to = Math.min(fin, from + 2_000); // a few thousand blocks a look: public nodes refuse wider ranges
 					found = await scanEvmVault(node.rpc, vault, net, from, to);
 					cursor = to + 1;
+					if (to < fin) this.xBehind.add(net); else this.xBehind.delete(net); // still catching up: keep reading, rest when level
 				}
 				let ok = true;
 				for (const d of found.deposits) {
@@ -989,9 +1029,10 @@ export class NodeCore {
 	/** the crew upgrade: while staked, say on the chain a few times an hour that this node is online, and where to reach it */
 	private async checkIn(now: number) {
 		const by = this.by, seq = this.seq;
-		if (!by || !seq || this.broken || this.halted || !crewOn(this.state) || !isCandidate(this.state, by.address) || now - this.checkinLook < 60_000) return;
+		const back = !!by && benchOver(this.state, by.address, this.state.time); // benched, and the bench is over: check in now, to be back
+		if (!by || !seq || this.broken || this.halted || !crewOn(this.state) || !(isCandidate(this.state, by.address) || back) || now - this.checkinLook < 60_000) return;
 		const n = this.state.nodes && Object.hasOwn(this.state.nodes, by.address) ? this.state.nodes[by.address] : null;
-		if (n && this.state.time - n.at < RULES.checkinWindowMs / 3) return;
+		if (n && this.state.time - n.at < (back ? RULES.checkinGapMs : RULES.checkinWindowMs / 3)) return;
 		this.checkinLook = now;
 		// it quotes the newest block it holds; without a public address it is a checker only (never drawn to make blocks)
 		const s = this.state, data = { seen: [s.height, s.last], ...(this.cfg.selfUrl ? { url: this.cfg.selfUrl } : {}), ...(s.heart && this.cfg.blockBytes ? { big: this.cfg.blockBytes } : {}) };
@@ -1011,7 +1052,8 @@ export class NodeCore {
 		this.by = mk ? { address: mk.address, secret: '' } : this.cfg.validator ?? null;
 		const me = m && mk && this.licensedHere(state) ? { address: mk.address, book: m.book } : null;
 		if (me) this.bookReady(state);
-		this.sw = new Swarm(state, this.swarmIO(), me, { ...(this.cfg.swarmHeartbeatMs ? { heartbeatMs: this.cfg.swarmHeartbeatMs } : {}) });
+		this.sw = new Swarm(state, this.swarmIO(), me, { ...(this.cfg.swarmHeartbeatMs ? { heartbeatMs: this.cfg.swarmHeartbeatMs } : {}), ...(this.cfg.swarmBackupWaitMs ? { backupWaitMs: this.cfg.swarmBackupWaitMs } : {}) });
+		await this.sw.restore(); // the blocks not final yet and the transactions waiting before a restart
 		this.seq = new SwarmSeq(this.sw) as unknown as Sequencer;
 		await this.wake(200);
 	}
@@ -1028,10 +1070,11 @@ export class NodeCore {
 			send: (peer, msg) => { if (this.outbox.length < 2_000) this.outbox.push({ peer, msg }); },
 			fetch: async (peer, hash) => { try { const r = await this.getFrom(peer, `/swarm/block/${hash}`); return r?.block ?? null; } catch { return null; } },
 			storeFinal: (block, state) => {
-				this.store.commit(block, state, 0); this.store.noteSet('bh:' + state.last, String(block.height)); this.keepSnapshot(block, state);
+				this.store.commit(block, state, 0); if (!this.store.blockByHash) this.store.noteSet('bh:' + state.last, String(block.height)); this.keepSnapshot(block, state);
 				try { this.onBlock?.(); } catch { /* a listener's trouble is never the chain's */ }
 			},
 			noteGet: (k) => this.store.noteGet(k), noteSet: (k, v) => this.store.noteSet(k, v),
+			...(this.store.noteDrop ? { noteDrop: (from: string, below: string) => this.store.noteDrop!(from, below) } : {}),
 			report: (a, b) => { void this.reportDouble(a, b).catch(() => {}); },
 		};
 	}
@@ -1056,7 +1099,7 @@ export class NodeCore {
 		const from = this.cfg.selfUrl;
 		await Promise.allSettled(out.map(async ({ peer, msg }) => {
 			// transactions go through the door every node has (/tx: an old-style node making blocks takes them too); blocks to /swarm
-			const [path, body] = msg.kind === 'tx' ? ['/tx', { tx: msg.tx }] : ['/swarm', { msg, from }];
+			const [path, body] = msg.kind === 'tx' ? ['/tx?relay=1', { tx: msg.tx }] : ['/swarm', { msg, from }]; // (relay=1: passed on by a node, not sent by its owner)
 			if (this.net) { this.net.post(peer, path, body); return; }
 			await fetch(peer + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(5_000) }).catch(() => {});
 		}));
@@ -1068,12 +1111,20 @@ export class NodeCore {
 		await this.one(async () => {
 			const mk = this.cfg.maker, m = this.maker;
 			if (mk && m && !sw.maker && this.licensedHere(sw.best())) { this.bookReady(sw.best()); sw.setMaker({ address: mk.address, book: m.book }); this.by = { address: mk.address, secret: '' }; }
+			else if (mk && m && !sw.maker) { // a spare machine: it takes over once the active one has gone silent (licensed at the next look)
+				const tx = await this.standbyTx(sw.best(), Date.now()).catch(() => null);
+				if (tx) { try { await sw.onTx(tx); this.standby = 'took over: waiting for the block that makes this machine the active one'; } catch (e) { this.standby = 'takeover refused: ' + (e as Error).message; } }
+			}
 			await this.swarmPull();
 			await sw.tick();
 		});
 		await this.flush();
-		const busy = sw.waiting().length > 0 || sw.forks.chain().some((b) => b.txs.length > 0); // (payments not final yet)
-		await this.wake(busy ? this.cfg.swarmTickMs ?? 250 : this.cfg.swarmIdleMs ?? 2_000);
+		sw.saveNote();
+		const busy = sw.busy(); // (payments not final yet; node housekeeping waits for the resting block)
+		// and at the very moment its own turn comes (a resting node would else be up to a whole idle look late, and its backups
+		// would make the block); never sooner than a busy look
+		const due = sw.dueIn(), look = busy ? this.cfg.swarmTickMs ?? 250 : this.cfg.swarmIdleMs ?? 2_000;
+		await this.wake(due === null ? look : Math.min(look, Math.max(this.cfg.swarmTickMs ?? 250, due + 50)));
 	}
 	/** every 2 s, ask one peer how far it is; if it is ahead, take its blocks (from its stored ones when far behind) */
 	private async swarmPull() {
@@ -1105,6 +1156,7 @@ export class NodeCore {
 	/** a block this node holds by its hash (a final one from disk) */
 	private blockByHash(hash: string): Block | null {
 		const b = this.sw?.forks.blockOf(hash); if (b) return b;
+		const kept = this.store.blockByHash?.(hash); if (kept) return kept;
 		const h = Number(this.store.noteGet('bh:' + hash)); return Number.isSafeInteger(h) && h > 0 ? this.store.block(h) : null;
 	}
 	/** is this node a licensed vault signer: its account's live node names this node's own vault key on the chain? */
@@ -1128,6 +1180,24 @@ export class NodeCore {
 		const nodes = net ? eachInTurn(this.nodesOf(net).map((n) => n.rpc)) : null;
 		if (!nodes) return sigs;
 		try { const set = new Set(decodeSigners(await nodes('eth_call', [{ to: vault, data: '0x' + SIGNERS_SELECTOR }, 'latest'])).keys.map((k) => k.toLowerCase())); return sigs.filter((x) => set.has(x.signer.toLowerCase())); } catch { return sigs; }
+	}
+	private takeoverLook = 0;
+	/** what this machine is doing as a noderunner, for its status page */
+	standby = '';
+	/** a spare machine (named by its account's node.spare: this book and hand key): once the active machine has not checked in
+	    for SPARES.silentMs, its takeover, signed with this machine's hand key. Null otherwise; looks at most once a minute. It
+	    never takes over with a vault key other than the node's (the vaults' signers would no longer match). */
+	async standbyTx(st: State, now: number): Promise<Tx | null> {
+		const mk = this.cfg.maker, m = this.maker;
+		if (!mk || !m || this.seq || !sparesOn(st) || now - this.takeoverLook < 60_000) return null;
+		const r = regOf(st, mk.address);
+		if (!r?.spares?.some((x) => x.hand === m.hand.address && x.root === m.book.root(0) && x.seed === m.book.seed)) { this.standby = ''; return null; }
+		this.takeoverLook = now;
+		const mine = this.cfg.vaultKey !== undefined ? vaultKeyOf(this.cfg.vaultKey) : null;
+		if (r.vault && (mine === null || evmAddressOf(mine).toLowerCase() !== r.vault)) { this.standby = `a noderunner, but its VAULT_KEY is not the node's (${r.vault}): it will not take over until it runs with that key`; return null; }
+		const last = Math.max(st.nodes && Object.hasOwn(st.nodes, mk.address) ? st.nodes[mk.address].at : 0, r.since ?? 0), quiet = Math.max(now, st.time) - last;
+		if (!r.stop && quiet < SPARES.silentMs) { this.standby = `a noderunner: the active machine was seen ${Math.round(quiet / 60_000)} minutes ago (takes over after ${SPARES.silentMs / 60_000})`; return null; }
+		return signTx(m.hand.secret, { chain: this.first.chain, from: mk.address, signer: m.hand.address, nonce: nonceOf(st, mk.address) + 1, type: 'node.takeover', data: {} });
 	}
 	/** does the chain hold this node's own keys, licensed and live, for its account? */
 	private licensedHere(st: State): boolean {
@@ -1442,7 +1512,7 @@ export class NodeCore {
 				const b = s.lbatches && Object.hasOwn(s.lbatches, ly[1] + '/' + ly[2]) ? s.lbatches[ly[1] + '/' + ly[2]] : null, dp = s.ldeps && Object.hasOwn(s.ldeps, ly[1] + '/' + ly[2]) ? s.ldeps[ly[1] + '/' + ly[2]] : null;
 				return { status: 200, body: { batch: b, deposit: dp } };
 			}
-			if (path === '/') return { status: 200, body: { name: 'Dznye', chain: s.chain, coin: NATIVE, authority: s.authority, validators: s.validators, needed: fewestSigners(s), power: ((w) => ({ total: w.total, needed: w.need }))(weights(s)), staked: !!s.staked, fee: s.fee ?? 0, height: s.height, last: s.last, time: s.time, snapshot: ((n) => (n ? { height: n.block.height, hash: n.state.last } : undefined))(this.snapshot()), role: this.halted ? 'halted' : this.seq ? (this.alone ? 'leader' : this.engine ? 'validator' : 'standby') : 'follower', haltHeight: this.cfg.haltHeight || undefined, waiting: this.seq?.waiting ?? 0, alert: this.alert || undefined, clock: this.clock || undefined, leader: this.seq ? undefined : this.cfg.leader, sun: s.sun ? true : undefined, operator: this.cfg.operator } };
+			if (path === '/') return { status: 200, body: { name: 'Dznye', chain: s.chain, coin: NATIVE, authority: s.authority, validators: s.validators, needed: fewestSigners(s), power: ((w) => ({ total: w.total, needed: w.need }))(weights(s)), staked: !!s.staked, fee: s.fee ?? 0, height: s.height, last: s.last, time: s.time, snapshot: ((n) => (n ? { height: n.block.height, hash: n.state.last } : undefined))(this.snapshot()), role: this.halted ? 'halted' : this.seq ? (this.alone ? 'leader' : this.engine ? 'validator' : 'standby') : 'follower', haltHeight: this.cfg.haltHeight || undefined, waiting: this.seq?.waiting ?? 0, alert: this.alert || undefined, clock: this.clock || undefined, leader: this.seq ? undefined : this.cfg.leader, sun: s.sun ? true : undefined, backing: s.sun?.backing ? { ...s.sun.backing, counted: 'promised in the genesis block; the reserve counts only dollars that arrive' } : undefined, hiddenKeys: hkOn(s) || undefined, operator: this.cfg.operator } };
 			// on a chain with the Sun, the genesis settings travel with it, so a follower can build the very same first state
 			if (path === '/genesis') return { status: 200, body: this.cfg.sun ? { ...this.first, sunGenesis: this.cfg.sun } : this.first };
 			// the Sun: where the 12,000,000 DZY are, every rule and number, and one account's locks, raffle and deposit
@@ -1616,7 +1686,10 @@ export class NodeCore {
 				if (!this.maker || !this.cfg.maker) return { status: 404, body: { error: 'This node is not a maker node' } };
 				const r = regOf(s, this.cfg.maker.address), live = !!r && regLive(s, this.cfg.maker.address) && r.hand === this.maker.hand.address;
 				const ask = { root: this.maker.book.root(0), seed: this.maker.book.seed, hand: this.maker.hand.address, ...(this.cfg.vaultKey ? { vault: evmAddressOf(vaultKeyOf(this.cfg.vaultKey)!) } : {}) };
-				return { status: 200, body: { account: this.cfg.maker.address, licensed: live, ...(live ? { term: { endsAtChainMinute: r!.end, blocks: r!.n } } : { ask: r ? { type: 'node.move', data: ask } : { type: 'node.register', data: { ...ask, fromStake: true, days: 365 } }, note: 'The owner signs this from the wallet (choose the stake and the term). Nothing else is needed.' }) } };
+				// an account that already runs a live node on another machine: this one can also be named its spare (node.spare)
+				const spareAsk = r && live === false && regLive(s, this.cfg.maker.address) && sparesOn(s) ? { type: 'node.spare', data: { root: ask.root, seed: ask.seed, hand: ask.hand }, note: `a noderunner: it takes over by itself after ${SPARES.silentMs / 60_000} silent minutes of the active one; run it with the node's VAULT_KEY` } : null;
+				const isSpare = !!r?.spares?.some((x) => x.hand === ask.hand);
+				return { status: 200, body: { account: this.cfg.maker.address, licensed: live, ...(spareAsk && !isSpare ? { spare: spareAsk } : {}), ...(isSpare ? { spareOf: true, standby: this.standby } : {}), ...(live ? { term: { endsAtChainMinute: r!.end, blocks: r!.n } } : { ask: r ? { type: 'node.move', data: ask } : { type: 'node.register', data: { ...ask, fromStake: true, days: 365 } }, note: 'The owner signs this from the wallet (choose the stake and the term). Nothing else is needed.' }) } };
 			}
 			if (path === '/exchange/signer' && this.maker && this.cfg.vaultKey === undefined) return { status: 404, body: { error: 'This node holds no account key: it signs vault payouts only with a VAULT_KEY of its own' } };
 			if (path === '/exchange/signer') return this.by ? { status: 200, body: { validator: this.by.address, evm: evmAddressOf(await this.vaultSigningKey()), ownVaultKey: this.cfg.vaultKey !== undefined } } : { status: 404, body: { error: 'This node holds no validator key' } };
@@ -1669,7 +1742,8 @@ export class NodeCore {
 			const acct = path.match(/^\/account\/([0-9a-f]{64})$/);
 			if (acct) {
 				const a: Account = Object.hasOwn(s.accounts, acct[1]) ? s.accounts[acct[1]] : { nonce: 0, bal: {} };
-				return { status: 200, body: { address: acct[1], balances: a.bal, nonce: a.nonce, nextNonce: (this.seq ? this.seq.pendingNonce(acct[1]) : a.nonce) + 1, keys: a.keys ?? [], firstKeyOff: !!a.off, agents: a.agents ?? {}, guardian: a.guardian ?? null, recover: a.recover ?? null, name: a.name ?? null, solana: solanaAddress(acct[1]), links: a.links ?? {}, multi: a.multi ?? null, hashKey: a.q ?? null, stake: s.stakes && Object.hasOwn(s.stakes, acct[1]) ? s.stakes[acct[1]] : null } };
+				return { status: 200, body: { address: acct[1], balances: a.bal, nonce: a.nonce, nextNonce: (this.seq ? this.seq.pendingNonce(acct[1]) : a.nonce) + 1, ...(hkOn(s) ? { hidden: { fp: a.hk?.fp ?? acct[1], used: a.hk?.n ?? 0, nextKey: (a.hk?.n ?? 0) + ((this.seq ? this.seq.pendingNonce(acct[1]) : a.nonce) - a.nonce) } } : {}), keys: a.keys ?? [], firstKeyOff: !!a.off, agents: a.agents ?? {}, guardian: a.guardian ?? null, recover: a.recover ?? null, name: a.name ?? null, solana: hkOn(s) ? null : solanaAddress(acct[1]), // a hidden-key address is a fingerprint, not a key: no Solana address
+ links: a.links ?? {}, multi: a.multi ?? null, hashKey: a.q ?? null, appKey: a.app ?? null, stake: s.stakes && Object.hasOwn(s.stakes, acct[1]) ? s.stakes[acct[1]] : null } };
 			}
 			const one = path.match(/^\/block\/(\d{1,15})$/);
 			if (one) { const b = this.store.block(Number(one[1])); return b ? { status: 200, body: b } : { status: 404, body: { error: 'No such block' } }; }
@@ -1745,6 +1819,10 @@ export class NodeCore {
 		// a buyer tells the validators about dollars burned for DZY: off the chain, checked by each validator itself
 		// the exchange: list a deployed vault. This node checks the contract on its own chain first (code there, first set,
 		// signers exactly this chain's validators), then agrees on the chain (x.vault). Anyone may ask; a wrong vault is refused.
+		if (path === '/exchange/looking') { // a payment page is open on a coin: the vaults are read now and for 20 minutes after the last ask
+			if (!this.allow('xk:' + (req.ip || 'unknown'), 30)) return { status: 429, body: { error: 'Slow down a little' } };
+			return { status: 200, body: { ok: true, until: this.looking(Date.now()) } };
+		}
 		if (path === '/exchange/paid') { // a wallet names its payment into a vault; the node checks it on that chain itself
 			if (req.body.length > 500) return { status: 413, body: { error: 'Too big' } };
 			if (!this.allow('xp:' + (req.ip || 'unknown'), 20)) return { status: 429, body: { error: 'Slow down a little' } };
@@ -1813,7 +1891,7 @@ export class NodeCore {
 		if (path === '/swarm') { // a block or a transaction passed on by a peer
 			if (!this.sw) return { status: 404, body: { error: 'This node does not run in the swarm' } };
 			const from = typeof body?.from === 'string' && this.swarmPeers().includes(body.from.replace(/\/+$/, '')) ? body.from.replace(/\/+$/, '') : undefined;
-			this.go(async () => { await this.sw!.receive(body.msg as SwarmMsg, from); await this.flush(); });
+			this.go(async () => { await this.sw!.receive(body.msg as SwarmMsg, from); await this.flush(); if (this.sw!.busy()) await this.wake(this.cfg.swarmTickMs ?? 250); }); // a resting node that hears of a payment looks within seconds: it may be the next maker drawn
 			return { status: 200, body: { ok: true } };
 		}
 		if (path === '/consensus' && !this.alone) { this.go(() => this.onMessage(body.msg as Msg)); return { status: 200, body: { ok: true } }; }

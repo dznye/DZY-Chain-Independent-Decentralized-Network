@@ -11,7 +11,7 @@ import * as T from './src/tickets.ts';
 import { produceBlock, proposerFor, blockHash } from './src/block.ts';
 import { Swarm } from './src/swarm.ts';
 import { commit, seal } from './src/layer.ts';
-import { sunBlock } from './src/sun.ts';
+import { sunBlock, testSleepFrom } from './src/sun.ts';
 
 let pass = 0, failed = 0; const test = async (name, fn) => { const t = Date.now(); try { const n = await fn(); pass++; console.log('ok  ', name, n ? '— ' + n : '', `(${Date.now() - t} ms)`); } catch (e) { failed++; console.log('FAIL', name, (e.stack ?? e.message).split('\n').slice(0, 6).join(' | ')); } };
 const DZY = 1e8, dzy = (n) => Math.round(n * DZY), K = await Promise.all(Array.from({ length: 6 }, () => newKey())), [V, A, B, C, D, U] = K, MAKERS = [A, B, C, D]; let chains = 0;
@@ -19,18 +19,22 @@ const clone = (x) => JSON.parse(JSON.stringify(x)), copy = (x) => { const c = cl
 const send = async (s, k, type, data = {}, signer) => L.applyTx(s, await L.signTx((signer ?? k).secret, { chain: s.chain, from: k.address, nonce: L.nonceOf(s, k.address) + 1, type, data, ...(signer ? { signer: signer.address } : {}) }), s.time, V.address);
 
 /** A, B, C and D licensed their nodes (book + hand key) and checked in; V made the switch-over block the old way */
-async function network() {
-	const n = 'dznye-swarm-t' + ++chains; L.testCrewFrom(n, 1); H.testHeartFrom(n, 2, [V.address]); H.testTimeFrom(n, 2); H.testProofFrom(n, 2); H.testFutureFrom(n, 2); L.testRaffleFrom(n, 2);
+async function network({ anchors } = {}) {
+	const n = 'dznye-swarm-t' + ++chains; L.testCrewFrom(n, 1); H.testHeartFrom(n, 2, anchors ?? [V.address]); H.testTimeFrom(n, 2); H.testProofFrom(n, 2); H.testFutureFrom(n, 2); L.testRaffleFrom(n, 2);
 	let s = await L.sunGenesis({ chain: n, time: 1_800_000_000_000, validators: [V.address], seedWait: 0, sales: K.map((k) => ({ to: k.address, units: dzy(5_000), paid: dzy(5_000) / 100, proof: 't' })) });
 	L.endBlock(s, 1, 0, V.address, s.time + 1000); s.height = 1; s.time += 1000; await sunBlock(s, s.time, 0, V.address, 0);
-	const secrets = {};
+	const secrets = {}, hands = {};
 	for (const k of MAKERS) {
-		secrets[k.address] = randomBytes(32).toString('hex'); const book = new T.TicketBook(secrets[k.address], 4096), hand = await newKey();
+		secrets[k.address] = randomBytes(32).toString('hex'); const book = new T.TicketBook(secrets[k.address], 4096), hand = hands[k.address] = await newKey();
 		await send(s, k, 'node.register', { amount: dzy(2_000), days: 365, root: book.root(0), seed: book.seed, hand: hand.address });
-		await send(s, k, 'node.checkin', { seen: [s.height, s.last], url: `https://${k.address.slice(0, 6)}.example` }, hand);
+		if (!anchors) await send(s, k, 'node.checkin', { seen: [s.height, s.last], url: `https://${k.address.slice(0, 6)}.example` }, hand);
+	}
+	if (anchors) { // an anchor's node is on the books from its start: they all check in a little later, together
+		s.time += L.RULES.checkinGapMs;
+		for (const k of MAKERS) await send(s, k, 'node.checkin', { seen: [s.height, s.last], url: `https://${k.address.slice(0, 6)}.example` }, hands[k.address]);
 	}
 	seal(s); s = commit((await produceBlock(s, [], s.time + 2000, V)).state);
-	return { base: copy(s), secrets };
+	return { base: copy(s), secrets, hands };
 }
 /** a simulated network: node i reaches the others after a random delay; `away` nodes hear nothing and say nothing */
 function simulate(base, secrets, seed = 11) {
@@ -127,6 +131,71 @@ await test('A waiting transaction that can never apply (a duty two nodes both po
 	const again = await L.signTx(U.secret, { chain: base.chain, from: U.address, nonce: bad.nonce, type: 'transfer', data: { asset: 'DZY', to: A.address, amount: dzy(1) } });
 	assert.ok(await n.onTx(again), 'the sender cannot send after the stuck one was dropped');
 	return 'the stuck transaction was dropped; the next one from the sender is accepted';
+});
+
+await test('A resting chain makes a block every 5 minutes; node check-ins ride in those blocks instead of setting off quick ones; a payment still becomes final in seconds', async () => {
+	const { base, secrets, hands } = await network(); testSleepFrom(base.chain, 2);
+	const net = simulate(base, secrets, 67), made = () => net.nodes.reduce((a, n) => a + n.swarm.stats.made, 0);
+	await net.step(20 * 60_000);
+	const rest = made(); assert.ok(rest >= 3 && rest <= 5, `${rest} blocks in 20 resting minutes`);
+	for (const k of MAKERS) {
+		const s = net.nodes[0].swarm.stateNow();
+		await net.nodes[0].swarm.onTx(await L.signTx(hands[k.address].secret, { chain: base.chain, from: k.address, nonce: L.nonceOf(s, k.address) + 1, type: 'node.checkin', data: { seen: [s.height, s.last], url: `https://${k.address.slice(0, 6)}.example` }, signer: hands[k.address].address }));
+	}
+	assert.equal(net.nodes[0].swarm.busy(), false, 'a check-in made the node busy');
+	const m0 = made(); await net.step(10 * 60_000);
+	const withCheckins = made() - m0; assert.ok(withCheckins <= 3, `${withCheckins} blocks in 10 minutes with 4 check-ins`);
+	const types = new Set(net.nodes[0].swarm.forks.chain().concat(net.nodes[0].stored).flatMap((b) => b.txs.map((t) => t.type)));
+	assert.ok(types.has('node.checkin'), 'the check-ins never went into a block');
+	const pay = await L.signTx(U.secret, { chain: base.chain, from: U.address, nonce: L.nonceOf(net.nodes[1].swarm.stateNow(), U.address) + 1, type: 'transfer', data: { asset: 'DZY', to: A.address, amount: dzy(1) } });
+	await net.nodes[1].swarm.onTx(pay); const t0 = net.t;
+	while (!net.nodes.every((n) => n.stored.some((b) => b.txs.some((t) => t.sig === pay.sig))) && net.t - t0 < 120_000) await net.step(1_000);
+	const secs = (net.t - t0) / 1000; assert.ok(secs < 60, `the payment took ${secs} s to be final everywhere`);
+	return `${rest} blocks in 20 resting minutes; ${withCheckins} in 10 minutes with 4 check-ins; a payment final on all 4 nodes in ${secs} s`;
+});
+
+await test('Each of the four nodes in turn is cut off while payments come in: the other three keep every payment settling; the one back checks in and is in the draw again within minutes; all agree after', async () => {
+	const { base, secrets, hands } = await network({ anchors: MAKERS.map((k) => k.address) }); L.testTurnsFrom(base.chain, 2); testSleepFrom(base.chain, 2); L.testReturnFrom(base.chain, 2); // as on dzy-mainnet: the four owners are the anchors
+	const net = simulate(base, secrets, 79); let nonce = L.nonceOf(base, U.address); const sent = [];
+	const pay = async (i) => { const tx = await L.signTx(U.secret, { chain: base.chain, from: U.address, nonce: ++nonce, type: 'transfer', data: { asset: 'DZY', to: B.address, amount: dzy(1) } }); await net.nodes[i].swarm.onTx(tx); sent.push(tx.sig); };
+	const finalOn = (n) => new Set(n.stored.flatMap((b) => b.txs.map((t) => t.sig)));
+	// what node.ts checkIn does: a running node checks in a few times an hour, and at once when its bench is over
+	const lastCheck = new Map();
+	const checkins = async () => {
+		for (const n of net.nodes) {
+			if (net.away.has(n.me) || net.t - (lastCheck.get(n.me) ?? 0) < 60_000) continue;
+			const s = n.swarm.best(), back = L.benchOver(s, n.me, s.time), seen = s.nodes?.[n.me];
+			if (!(L.isCandidate(s, n.me) || back) || (seen && s.time - seen.at < (back ? L.RULES.checkinGapMs : L.RULES.checkinWindowMs / 3))) continue;
+			lastCheck.set(n.me, net.t);
+			const tx = await L.signTx(hands[n.me].secret, { chain: base.chain, from: n.me, nonce: L.nonceOf(n.swarm.stateNow(), n.me) + 1, type: 'node.checkin', data: { seen: [s.height, s.last], url: `https://${n.me.slice(0, 6)}.example` }, signer: hands[n.me].address });
+			await n.swarm.onTx(tx).catch(() => {});
+		}
+	};
+	const run = async (ms) => { const end = net.t + ms; while (net.t < end) { await checkins(); await net.step(5_000); } };
+	const slow = [], returned = [];
+	for (let off = 0; off < 4; off++) {
+		net.away.add(net.nodes[off].me);
+		for (let k = 0; k < 4; k++) {
+			const at = (off + 1 + (k % 3)) % 4; await pay(at); const sig = sent[sent.length - 1], t0 = net.t;
+			while (!net.nodes.filter((n) => !net.away.has(n.me)).every((n) => finalOn(n).has(sig)) && net.t - t0 < 90_000) { await checkins(); await net.step(1_000); }
+			slow.push((net.t - t0) / 1000);
+			assert.ok(net.t - t0 < 90_000, `with node ${off} cut off, a payment was not final on the other three within 90 s`);
+		}
+		await run(60_000);
+		net.away.delete(net.nodes[off].me);
+		// back: in the draw again (its bench over, its check-in in a block) before the next node goes
+		// (and caught up: on a resting chain it hears of the next block within 5 minutes and fetches what it missed)
+		const me = net.nodes[off], top = () => Math.max(...net.nodes.map((n) => n.swarm.forks.final().height));
+		const t0 = net.t, inDraw = () => me.swarm.best().height >= top() && net.nodes.every((n) => n.swarm.best().validators.includes(me.me) && !n.swarm.best().stakes[me.me].jailed);
+		while (!inDraw() && net.t - t0 < 30 * 60_000) await run(10_000);
+		assert.ok(inDraw(), `node ${off} was not back in the draw 30 minutes after it returned`);
+		returned.push(Math.round((net.t - t0) / 60_000));
+	}
+	await run(12 * 60_000);
+	const lines = net.nodes.map((n) => n.stored.map((b) => b.stateRoot)), k = Math.min(...lines.map((l) => l.length));
+	for (const l of lines) assert.deepEqual(l.slice(0, k), lines[0].slice(0, k), 'two nodes stored different final blocks');
+	for (const n of net.nodes) for (const s of sent) assert.ok(finalOn(n).has(s), 'a node is missing a final payment');
+	return `16 payments, each final on the three running nodes in ${Math.min(...slow)}-${Math.max(...slow)} s; back in the draw after ${returned.join(', ')} min; all 4 agree on ${k} final blocks`;
 });
 
 console.log(`\n${pass} passed, ${failed} failed`); if (failed) process.exitCode = 1;
